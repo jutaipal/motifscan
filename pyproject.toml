@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tss_motif"
+version = "0.1.0"
+description = "TSS-aligned and genome-wide TF motif scanning (HT-/CAP-SELEX PWMs), C core with NumPy interface"
+requires-python = ">=3.8"
+dependencies = ["numpy"]
+
+[tool.setuptools]
+packages = ["tss_motif"]
