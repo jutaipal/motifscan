@@ -99,10 +99,28 @@ for (counter2 = 0; counter2 < maximum_width; counter2++)
 return(0);
 }
 
-/* ===== copied unchanged from localmax-motif.c lines 274-353 ===== */
+/* ADDED (not in localmax-motif.c): lookahead for early exit. The PWM is cut into blocks of up to 4
+   adjacent columns; tab[b][i] = score of block b for the 4^n bases encoded in bits i (one table lookup
+   replaces n column additions). Blocks are visited in order of selectivity; suffix[k] = sum of the maxima
+   of the blocks not yet visited. A position is skipped only when even the best remaining bases cannot
+   reach the cutoff (with LOOKAHEAD_EPS margin for floating-point rounding); every position that is not
+   skipped is scored by the original loop in the original column order, so reported scores and the
+   >= cut_off decision are unchanged. */
+#define LOOKAHEAD_EPS 1e-9
+#define LA_MAXB ((MAX_WIDTH_OF_PWM + 3) / 4)
+struct lookahead {
+    short int nblocks;
+    short int shift[LA_MAXB];        /* bit offset of block (visit order) in main_reg */
+    uint64_t imask[LA_MAXB];         /* 4^n - 1 */
+    double suffix[LA_MAXB + 1];
+    double tab[LA_MAXB][256];
+};
+
+/* ===== copied from localmax-motif.c lines 274-353; ONLY CHANGE: optional lookahead argument `la`
+   (NULL = original behaviour) and the marked early-exit block ===== */
 short int Findpwmmatch_from_bitstream(struct normalized_pwm *p, double cut_off,
                                     uint64_t *bitstream, size_t sequence_length,
-                                    struct match *match) {
+                                    struct match *match, const struct lookahead *la) {
    
     //PrintNormalizedMotif(p);
     //printf("\nCutoff: %f", cut_off);
@@ -139,6 +157,16 @@ short int Findpwmmatch_from_bitstream(struct normalized_pwm *p, double cut_off,
     
     // Process all possible positions
     while (current_position + (*p).width <= sequence_length) {
+        /* ADDED: early exit (see struct lookahead) */
+        short int skip = 0;
+        if (la) {
+            double bound = 0;
+            for (short int k = 0; k < la->nblocks; k++) {
+                bound += la->tab[k][(main_reg >> la->shift[k]) & la->imask[k]];
+                if (bound + la->suffix[k+1] < cut_off - LOOKAHEAD_EPS) { skip = 1; break; }
+            }
+        }
+        if (!skip) {   /* ADDED condition; block below is the original scoring code */
         // Calculate score for current position
         for (score = 0, pwm_position = (*p).width-1; pwm_position >= 0; pwm_position--) {
             nucleotide = (main_reg & mask_ULL[1][pwm_position]) >> (2 * pwm_position);
@@ -152,7 +180,8 @@ short int Findpwmmatch_from_bitstream(struct normalized_pwm *p, double cut_off,
             (*match).position[number_of_matches] = sequence_length - current_position - (*p).width;
             //printf("\nMatch!! Score %f at position: %hi",score, (*match).position[number_of_matches]);
         }
-        
+        }   /* ADDED: end of if (!skip) */
+
         // Shift bits
         uint64_t new_bits = (source_reg & 0x3) << (64 - shift_amount);
         main_reg = (main_reg >> shift_amount) | new_bits;
@@ -369,7 +398,45 @@ typedef struct {
     struct normalized_pwm fwd;  /* log-ratio PWM, + strand */
     struct normalized_pwm rc;   /* reverse complement of fwd, scored on the same bitstream = - strand */
     double minscore, maxscore, cutoff;
+    struct lookahead la_fwd, la_rc;   /* ADDED: early-exit tables for fwd / rc */
 } Motif;
+
+/* ADDED: early exit on (default) / off (-nolookahead); results are identical either way */
+int use_lookahead = 1;
+
+/* ADDED: builds the lookahead for a log-ratio PWM. Blocks = columns [4j, 4j+4) (last block may be
+   shorter). Column c is stored at bits 2*(width-1-c) of main_reg (as in Findpwmmatch_from_bitstream).
+   Visit order: largest (max - mean) block score first, i.e. where a random sequence loses most. */
+static void make_lookahead(const struct normalized_pwm *p, struct lookahead *la)
+{
+    short int w = p->width, nb = (w + 3) / 4, order[LA_MAXB];
+    double gain[LA_MAXB], bmax[LA_MAXB], tab[LA_MAXB][256];
+    for (short int j = 0; j < nb; j++) {
+        short int c0 = 4 * j, n = (short int)(w - c0 < 4 ? w - c0 : 4);
+        int nidx = 1 << (2 * n);
+        double mx = -INFINITY, sum = 0;
+        for (int i = 0; i < nidx; i++) {
+            double v = 0;
+            for (short int c = c0; c < c0 + n; c++) v += p->fraction[(i >> (2 * (c0 + n - 1 - c))) & 3][c];
+            tab[j][i] = v; sum += v; if (v > mx) mx = v;
+        }
+        bmax[j] = mx; gain[j] = mx - sum / nidx; order[j] = j;
+    }
+    for (short int i = 1; i < nb; i++) {                /* insertion sort by gain, stable */
+        short int b = order[i], k = i;
+        while (k > 0 && gain[order[k-1]] < gain[b]) { order[k] = order[k-1]; k--; }
+        order[k] = b;
+    }
+    la->nblocks = nb;
+    for (short int k = 0; k < nb; k++) {
+        short int j = order[k], c0 = 4 * j, n = (short int)(w - c0 < 4 ? w - c0 : 4);
+        la->shift[k] = (short int)(2 * (w - c0 - n));
+        la->imask[k] = (1ULL << (2 * n)) - 1;
+        memcpy(la->tab[k], tab[j], sizeof(double) * (1 << (2 * n)));
+    }
+    la->suffix[nb] = 0;
+    for (short int k = nb - 1; k >= 0; k--) la->suffix[k] = la->suffix[k+1] + bmax[order[k]];
+}
 
 typedef struct { int len; int tss0; uint32_t rid; } ReadInfo;
 
@@ -473,7 +540,8 @@ static void *scan_worker(void *arg)
             if (L < M->width) continue;
             uint64_t *bs = w->bits + (size_t)r * BS_WORDS;
             for (int s = 0; s < 2; s++) {
-                short int n = Findpwmmatch_from_bitstream(s ? &M->rc : &M->fwd, M->cutoff, bs, (size_t)L, &m);
+                short int n = Findpwmmatch_from_bitstream(s ? &M->rc : &M->fwd, M->cutoff, bs, (size_t)L, &m,
+                                                          use_lookahead ? (s ? &M->la_rc : &M->la_fwd) : NULL);
                 uint64_t *h = s ? hr : hf;
                 for (int i = 1; i <= n; i++) {
                     int rel0 = m.position[i] + M->centre_offset - t0;
@@ -593,6 +661,7 @@ static void usage(const char *p)
         "  -t=N           threads (default: number of CPUs)\n"
         "  -o=PREFIX      output prefix (default tss_motif)\n"
         "  -pcl           also write Cluster 3.0 (.pcl) versions of the matrices\n"
+        "  -nolookahead   score every position fully (slower; results are identical)\n"
         "  -hits          also dump every match: PREFIX_hits.bin (12-byte records rid,ms,pos,score;\n"
         "                 ms = motif row in PREFIX_motifs.tsv * 2 + strand, 0 = +, 1 = -) and\n"
         "                 PREFIX_reads.tsv (rid, header, length, 0-based TSS). One line per match, so\n"
@@ -624,6 +693,7 @@ int main(int argc, char *argv[])
         else if (strncmp(a, "-o=", 3) == 0) prefix = a + 3;
         else if (strcmp(a, "-pcl") == 0) pcl = 1;
         else if (strcmp(a, "-hits") == 0) dump = 1;
+        else if (strcmp(a, "-nolookahead") == 0) use_lookahead = 0;   /* ADDED */
         else if (strcmp(a, "-h") == 0) { usage(argv[0]); return 0; }
         else if (a[0] == '-' && a[1] != '\0') { fprintf(stderr, "Unknown option %s\n", a); usage(argv[0]); return 2; }
         else infile = a;
@@ -697,6 +767,7 @@ int main(int argc, char *argv[])
             M->minscore += mn; M->maxscore += mx;
         }
         M->cutoff = use_score ? score_cut : M->minscore + frac * (M->maxscore - M->minscore);
+        make_lookahead(&M->fwd, &M->la_fwd); make_lookahead(&M->rc, &M->la_rc);   /* ADDED */
         width_used[im->width] = 1;
     }
 

@@ -19,6 +19,7 @@ const char *tss_motif_name(int k) { return (k >= 0 && k < NMOTIFS_ALL) ? INLINED
 int tss_motif_width(int k) { return (k >= 0 && k < NMOTIFS_ALL) ? INLINED_MOTIFS[k].width : -1; }
 void tss_constants(int *out) { out[0] = REL_N; out[1] = REL_OFF; out[2] = MAX_READ_LEN; out[3] = MAX_WIDTH_OF_PWM; }
 void tss_free(void *p) { free(p); }
+void tss_set_lookahead(int on) { use_lookahead = on ? 1 : 0; }   /* for testing: results are identical */
 
 static void free_pwm(struct normalized_pwm *p)
 {
@@ -66,6 +67,7 @@ static int build_motifs(Motif *motifs, const int *sel, int nm, const double *cut
             M->minscore += mn; M->maxscore += mx;
         }
         M->cutoff = cut_is_score[k] ? cut_value[k] : M->minscore + cut_value[k] * (M->maxscore - M->minscore);
+        make_lookahead(&M->fwd, &M->la_fwd); make_lookahead(&M->rc, &M->la_rc);
         if (width_used) width_used[im->width] = 1;
     }
     return 0;
@@ -241,7 +243,8 @@ static void *genome_worker(void *arg)
             if (T->span < M->width) continue;
             uint64_t *bs = w->bits + (size_t)t * w->bsw;
             for (int s = 0; s < 2; s++) {
-                short int n = Findpwmmatch_from_bitstream(s ? &M->rc : &M->fwd, M->cutoff, bs, (size_t)T->span, &m);
+                short int n = Findpwmmatch_from_bitstream(s ? &M->rc : &M->fwd, M->cutoff, bs, (size_t)T->span, &m,
+                                                          use_lookahead ? (s ? &M->la_rc : &M->la_fwd) : NULL);
                 for (int i = 1; i <= n; i++) {
                     int p = m.position[i];
                     if (p >= T->own) continue;          /* start belongs to the next tile */
