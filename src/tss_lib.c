@@ -277,11 +277,69 @@ static int run_genome_batch(GWork *gw, pthread_t *th, int nthreads, int ntiles)
     return 0;
 }
 
+/* ---------------- region mask (BED intervals prepared in Python) ----------------
+   nchrom < 0: no mask, every record is used whole. Otherwise names_blob holds nchrom '\0'-terminated
+   chromosome names sorted by strcmp; intervals of chromosome c are [st[j], en[j]) for j in off[c]..off[c+1]-1,
+   sorted, non-overlapping, 0-based. A FASTA record is matched by the first word of its header; records with
+   no intervals are not used. found[c] is set to 1 when chromosome c is seen in the FASTA.
+   invert = 1: the intervals are EXCLUDED instead (used are the gaps between them; records whose chromosome
+   is not listed are used whole). */
+typedef struct { int n, inv; const char **names; const int64_t *off, *st, *en; int *found; } Regions;
+
+static int regions_init(Regions *R, const char *blob, int nchrom, const int64_t *off, const int64_t *st,
+                        const int64_t *en, int *found, int invert)
+{
+    R->n = nchrom; R->inv = invert; R->names = NULL; R->off = off; R->st = st; R->en = en; R->found = found;
+    if (nchrom <= 0) return 0;
+    R->names = malloc(sizeof(char *) * nchrom);
+    if (!R->names) return -1;
+    for (int c = 0; c < nchrom; c++) { R->names[c] = blob; blob += strlen(blob) + 1; }
+    return 0;
+}
+
+/* -2 = no mask (use whole record), -1 = record not in mask, else chromosome index */
+static int regions_lookup(const Regions *R, const char *hdr)
+{
+    if (R->n < 0) return -2;
+    char key[1024]; size_t n = 0;
+    while (hdr[n] && !isspace((unsigned char)hdr[n]) && n < sizeof key - 1) { key[n] = hdr[n]; n++; }
+    key[n] = '\0';
+    int lo = 0, hi = R->n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, c = strcmp(key, R->names[mid]);
+        if (c == 0) { R->found[mid] = 1; return mid; }
+        if (c < 0) hi = mid - 1; else lo = mid + 1;
+    }
+    return R->inv ? -2 : -1;
+}
+
+/* number of ranges for a record and range j clipped to [0, slen) */
+static int64_t regions_count(const Regions *R, int ci)
+{
+    if (ci == -2) return 1;
+    if (ci < 0) return 0;
+    return R->off[ci + 1] - R->off[ci] + (R->inv ? 1 : 0);
+}
+static void regions_range(const Regions *R, int ci, int64_t j, size_t slen, size_t *lo, size_t *hi)
+{
+    if (ci == -2) { *lo = 0; *hi = slen; return; }
+    int64_t s, e, b = R->off[ci], n = R->off[ci + 1] - b;
+    if (R->inv) { s = j == 0 ? 0 : R->en[b + j - 1]; e = j == n ? (int64_t)slen : R->st[b + j]; }
+    else { s = R->st[b + j]; e = R->en[b + j]; }
+    if (s < 0) s = 0;
+    if (e > (int64_t)slen) e = (int64_t)slen;
+    if (e < s) e = s;
+    *lo = (size_t)s; *hi = (size_t)e;
+}
+
 /* mot_out [nm*3] as TSS mode. *hits_out = GHit array (*n_hits records), *names_out = record headers,
-   one per line; free both with tss_free(). cnt_out [4] = records, bases, ACGT bases, tiles. */
+   one per line; free both with tss_free(). cnt_out [5] = records, bases, ACGT bases scanned, tiles,
+   records not in mask. Mask (optional, see Regions): only motif windows lying entirely inside an interval. */
 int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_value, const int *cut_is_score,
                     int nthreads, int tile, double *mot_out,
-                    void **hits_out, size_t *n_hits, char **names_out, size_t *names_bytes, long *cnt_out)
+                    void **hits_out, size_t *n_hits, char **names_out, size_t *names_bytes, long *cnt_out,
+                    const char *reg_names, int reg_n, const int64_t *reg_off, const int64_t *reg_st,
+                    const int64_t *reg_en, int *reg_found, int reg_invert)
 {
     if (nm < 1 || nm > 65535 || nthreads < 1 || tile < 1 || tile > TILE_MAX) return -2;
     *hits_out = NULL; *n_hits = 0; *names_out = NULL; *names_bytes = 0;
@@ -291,10 +349,12 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
     Fasta fa = {0}; char *hdr = NULL, *seq = NULL, *tmp = NULL; size_t hcap = 0, scap = 0, slen = 0;
     FILE *names = NULL; char *nbuf = NULL; size_t nsz = 0;
     uint64_t *bits = NULL; Tile *tiles = NULL; pthread_t *th = NULL; GWork *gw = NULL;
-    long nrec = 0, nbases = 0, nacgt = 0, ntiles_total = 0;
+    long nrec = 0, nbases = 0, nacgt = 0, ntiles_total = 0, nnoreg = 0;
+    Regions R;
+    if (regions_init(&R, reg_names, reg_n, reg_off, reg_st, reg_en, reg_found, reg_invert)) return -1;
 
     Motif *motifs = calloc(nm, sizeof(Motif));
-    if (!motifs) return -1;
+    if (!motifs) { free(R.names); return -1; }
     rc = build_motifs(motifs, sel, nm, cut_value, cut_is_score, NULL, &nbuilt);
     if (rc) goto done;
     for (int k = 0; k < nm; k++) if (motifs[k].width > maxw) maxw = motifs[k].width;
@@ -322,11 +382,16 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
         fprintf(names, "%s\n", hdr);
         nbases += (long)slen;
         if (slen > UINT32_MAX) { rc = -6; goto done; }
-        size_t i = 0;
-        while (i < slen) {
-            while (i < slen && encode_base(seq[i]) == UINT64_MAX) i++;
+        int ci = regions_lookup(&R, hdr);
+        if (ci == -1) nnoreg++;
+        for (int64_t rj = 0; rj < regions_count(&R, ci); rj++) {   /* whole record, or each mask interval */
+        size_t lo, hi;
+        regions_range(&R, ci, rj, slen, &lo, &hi);
+        size_t i = lo;
+        while (i < hi) {
+            while (i < hi && encode_base(seq[i]) == UINT64_MAX) i++;
             size_t a = i;
-            while (i < slen && encode_base(seq[i]) != UINT64_MAX) i++;
+            while (i < hi && encode_base(seq[i]) != UINT64_MAX) i++;
             size_t b = i;                                  /* ACGT run [a, b) */
             nacgt += (long)(b - a);
             for (size_t ts = a; ts < b; ts += (size_t)tile) {
@@ -340,6 +405,7 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
                 if (nt == GBATCH) { if (run_genome_batch(gw, th, nthreads, nt)) { rc = -1; goto done; } nt = 0; }
             }
         }
+        }   /* end of mask intervals */
     }
     if (nt > 0 && run_genome_batch(gw, th, nthreads, nt)) { rc = -1; goto done; }
 
@@ -356,14 +422,285 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
     for (int k = 0; k < nm; k++) {
         mot_out[k * 3 + 0] = motifs[k].minscore; mot_out[k * 3 + 1] = motifs[k].maxscore; mot_out[k * 3 + 2] = motifs[k].cutoff;
     }
-    cnt_out[0] = nrec; cnt_out[1] = nbases; cnt_out[2] = nacgt; cnt_out[3] = ntiles_total;
+    cnt_out[0] = nrec; cnt_out[1] = nbases; cnt_out[2] = nacgt; cnt_out[3] = ntiles_total; cnt_out[4] = nnoreg;
 
 done:
+    free(R.names);
     if (fa.f) fclose(fa.f);
     if (names) fclose(names);
     free(nbuf); free(fa.line); free(hdr); free(seq); free(tmp);
     if (gw) for (int t = 0; t < nthreads; t++) free(gw[t].out);
     free(gw); free(th); free(bits); free(tiles);
     free_motifs(motifs, nbuilt);
+    return rc;
+}
+
+/* =========================================================================
+   K-mer counting (gapped and ungapped). count_kmers() and reverse_complement_bitstream() are copied
+   unchanged from localmax-motif.c (lines 1554-1690). New code below them only cuts the input into
+   tiles and runs them in threads:
+   - each FASTA record is split at non-ACGT bases (split mode) or skipped if it has any (skip mode, as in
+     localmax-motif), lowercase is uppercased;
+   - an ACGT run is cut into tiles of `tile` k-mer start positions; a tile holds tile + span - 1 bases
+     (span = kmer_length + gap_length), so consecutive tiles share span - 1 bases and every start position
+     is counted exactly once;
+   - both strands: the tile's bitstream is reverse-complemented and counted again (as localmax-motif).
+   ========================================================================= */
+/* ===== copied unchanged from localmax-motif.c lines 1554-1690 ===== */
+short int reverse_complement_bitstream(uint64_t *bitstream, uint64_t *temp_bitstream,
+                                     size_t sequence_length) {
+    
+    size_t bitstream_length = (2 * sequence_length + 63) / 64;
+    
+    // Copy input to temp_bitstream first
+    for(int i = 0; i < bitstream_length; i++) temp_bitstream[i] = bitstream[i];
+ 
+    // printf("\nInput:\n"); for (size_t i = 0; i < bitstream_length; i++) {print_bitstream_as_dna(bitstream, i, sequence_length);}
+    
+    // Clear original bitstream for reverse complement
+    memset(bitstream, 0, bitstream_length * sizeof(uint64_t));
+    
+    // Process each base pair (2 bits)
+    for (size_t i = 0; i < sequence_length; i++) {
+        // Find block and position in input (temp_bitstream)
+        size_t in_block = (sequence_length - 1 - i) * 2 / 64;
+        size_t in_offset = ((sequence_length - 1 - i) * 2) % 64;
+        
+        // Get 2 bits from temp_bitstream
+        uint64_t base = (temp_bitstream[in_block] >> in_offset) & 0x3;
+        
+        // Complement the base (00->11, 01->10, 10->01, 11->00)
+        base = (~base) & 0x3;
+        
+        // Calculate output position in original bitstream
+        size_t out_block = i * 2 / 64;
+        size_t out_offset = (i * 2) % 64;
+        
+        // Write to original bitstream
+        bitstream[out_block] |= (base << out_offset);
+    }
+    
+    //printf("\nOutput:\n"); for (size_t i = 0; i < bitstream_length; i++) {print_bitstream_as_dna(bitstream, i, sequence_length);}
+    
+    return 1;
+}
+
+void count_kmers(uint64_t *results, uint64_t *bitstream, size_t sequence_length, size_t kmer_length, size_t gap_position, size_t gap_length) {
+    uint64_t main_reg = 0;
+    uint64_t source_reg = 0;
+    const int shift_amount = 2;
+    size_t total_kmers = sequence_length - kmer_length + 1 - gap_length;
+    size_t counted_kmers = 0;
+    size_t incoming_bits;
+    size_t last_source_block_moved = 0;
+    uint64_t kmer;
+    size_t current_block = 0;
+    // char* kmer_str = (char*)malloc(kmer_length + MAX_GAP_LENGTH + 1);
+    // kmer_str[kmer_length] = '\0';
+    
+    // printf("DEBUG: Starting kmer counting, expecting %zu kmers\n", total_kmers);
+    
+    size_t bitstream_length = (sequence_length * 2 + 63) / 64;
+
+    uint64_t *current_bitstream = bitstream;
+
+    // Load initial blocks
+    if (bitstream_length > 0) {
+        main_reg = *current_bitstream++;
+        bitstream_length--;
+        // printf("DEBUG: Loaded block %zu to main: %016lx\n", current_block++, main_reg);
+    }
+    if (bitstream_length > 0) {
+        source_reg = *current_bitstream++;
+        bitstream_length--;
+        // printf("DEBUG: Loaded block %zu to source: %016lx\n", current_block++, source_reg);
+    }
+
+    size_t total_blocks = (sequence_length + 31) / 32;  // How many blocks we should have
+    size_t total_number_of_blocks_left_to_move_to_source = total_blocks - 2;
+    size_t remaining_bits_in_main = 64; // counts bits left in source and finally main reg
+
+//asm("kmer_count_loop_start:");
+    while (counted_kmers < total_kmers) {
+        // printf("\nDEBUG: --- Iteration %zu ---\n", counted_kmers);
+        // printf("main_reg: %016lx, source_reg: %016lx\n", main_reg, source_reg);
+        // printf("remaining_bits_in_main: %zu\n", remaining_bits_in_main);
+
+        // Extract and count kmer
+        if (gap_length == 0) {
+            kmer = main_reg & ((1ULL << (2 * kmer_length)) - 1);
+        } else {
+            uint64_t mask = (1ULL << (2 * (kmer_length - gap_position))) - 1;
+            kmer = ((main_reg & mask) ^
+                   ((main_reg >> (2 * gap_length)) & ~mask)) &
+                   ((1ULL << (2 * kmer_length)) - 1);
+        }
+
+        // decode_kmer(kmer, kmer_length, gap_position, gap_length, kmer_str);
+        // printf("DEBUG: Kmer %zu = %s from block %zu\n", counted_kmers, kmer_str, current_block - 1);
+                             
+        results[kmer]++;
+        results[1ULL << (2 * kmer_length)]++;  // Increment total at the end of the array
+        counted_kmers++;
+
+        // Shift bits
+        uint64_t new_bits = (source_reg & 0x3) << (64 - shift_amount);
+        // printf("DEBUG: new_bits: %016lx\n", new_bits);
+
+        #ifdef __x86_64__
+        asm volatile (
+            "shrdq $2, %1, %0"
+            : "+r" (main_reg)
+            : "r" (source_reg)
+            : "cc"
+        );
+        #else
+        main_reg = (main_reg >> shift_amount) | new_bits;
+        #endif
+
+        source_reg >>= shift_amount;
+        remaining_bits_in_main -= 2;
+
+        // printf("DEBUG: After shift - main_reg: %016lx, source_reg: %016lx, blocks remaining:%li\n", main_reg, source_reg, total_number_of_blocks_remaining);
+
+        if (last_source_block_moved == 0 && remaining_bits_in_main == 0 && total_number_of_blocks_left_to_move_to_source == 0) {
+            remaining_bits_in_main = (sequence_length % 32) * 2;
+            last_source_block_moved = 1;
+            // printf("DEBUG: last block in source. Remaining blocks, bits %li, %li\n", total_number_of_blocks_left_to_move_to_source, remaining_bits_in_main);
+        }
+        
+        // Critical part: loading next block
+        if (last_source_block_moved == 0 && remaining_bits_in_main == 0 && total_number_of_blocks_left_to_move_to_source > 0) {
+                source_reg = *current_bitstream++;
+                total_number_of_blocks_left_to_move_to_source--;
+                remaining_bits_in_main = 64;
+                current_block++;
+                // printf("DEBUG: new block moved to source. Remaining blocks %li, %li\n", total_number_of_blocks_left_to_move_to_source, remaining_bits_in_main);
+            }
+
+    }
+//asm("kmer_count_loop_end:");
+    
+    // free(kmer_str);
+    // printf("DEBUG: Counted %zu kmers\n", counted_kmers);
+}
+/* ===== end of copied code ===== */
+
+typedef struct { size_t off; size_t len; } KTile;
+typedef struct {
+    const char *buf; const KTile *tiles; int ntiles; atomic_int *next;
+    int k, gp, gl, strands; uint64_t *res; uint64_t *bs, *tmp;
+} KWork;
+
+static void *kmer_worker(void *arg)
+{
+    KWork *w = (KWork *)arg;
+    for (;;) {
+        int t = atomic_fetch_add(w->next, 1);
+        if (t >= w->ntiles) break;
+        const KTile *T = &w->tiles[t];
+        size_t bl;
+        encode_dna_sequence(w->buf + T->off, w->bs, &bl);            /* tile contains only ACGT */
+        for (int s = 0; s < w->strands; s++) {
+            count_kmers(w->res, w->bs, T->len, (size_t)w->k, (size_t)w->gp, (size_t)w->gl);
+            if (s == 0 && w->strands == 2) reverse_complement_bitstream(w->bs, w->tmp, T->len);
+        }
+    }
+    return NULL;
+}
+
+static void run_kmer_batch(KWork *kw, pthread_t *th, int nthreads, int ntiles)
+{
+    atomic_int next;
+    atomic_store(&next, 0);
+    for (int t = 0; t < nthreads; t++) { kw[t].ntiles = ntiles; kw[t].next = &next; }
+    int started = start_threads(th, nthreads, kmer_worker, kw, sizeof(KWork));
+    if (started == 0) kmer_worker(&kw[0]);
+    for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+}
+
+#define KBATCH_BYTES (64u << 20)   /* sequence bytes per batch */
+#define KBATCH_TILES (1 << 20)
+
+/* out: zeroed array of 4^k + 1 counts (last element = total, as in localmax-motif). cnt_out [7] = records,
+   bases, ACGT bases used, tiles, records/intervals skipped (skip mode), runs shorter than the k-mer span,
+   records not in mask. Mask (optional, see Regions): only k-mers lying entirely inside an interval.
+   Returns 0, -1 memory, -2 bad arguments, -10 cannot open file. */
+int tss_count_kmers(const char *path, int k, int gap_position, int gap_length, int strands, int skip_nonacgt,
+                    int nthreads, int tile, uint64_t *out, long *cnt_out,
+                    const char *reg_names, int reg_n, const int64_t *reg_off, const int64_t *reg_st,
+                    const int64_t *reg_en, int *reg_found, int reg_invert)
+{
+    int span = k + gap_length;
+    if (k < 1 || gap_length < 0 || span > 32 || (strands != 1 && strands != 2) || nthreads < 1 || tile < 1) return -2;
+    if (gap_length == 0 && gap_position != 0) return -2;
+    if (gap_length > 0 && (gap_position < 1 || gap_position > k - 1)) return -2;
+    GenerateMask();
+
+    int rc = 0;
+    size_t nk = (size_t)1 << (2 * k), maxlen = (size_t)tile + span - 1;
+    size_t bsw = (2 * maxlen + 63) / 64 + 2;
+    Fasta fa = {0}; char *hdr = NULL, *seq = NULL; size_t hcap = 0, scap = 0, slen = 0;
+    char *buf = malloc(KBATCH_BYTES > maxlen + 1 ? KBATCH_BYTES : maxlen + 1);
+    size_t bufcap = KBATCH_BYTES > maxlen + 1 ? KBATCH_BYTES : maxlen + 1;
+    KTile *tiles = malloc(sizeof(KTile) * KBATCH_TILES);
+    pthread_t *th = malloc(sizeof(pthread_t) * nthreads);
+    KWork *kw = calloc(nthreads, sizeof(KWork));
+    long nrec = 0, nbases = 0, nacgt = 0, ntiles_total = 0, nskipped = 0, nshort = 0, nnoreg = 0;
+    Regions R;
+    if (regions_init(&R, reg_names, reg_n, reg_off, reg_st, reg_en, reg_found, reg_invert)) rc = -1;
+    if (!buf || !tiles || !th || !kw || rc) { rc = -1; goto done; }
+    for (int t = 0; t < nthreads; t++) {
+        kw[t].buf = buf; kw[t].tiles = tiles; kw[t].k = k; kw[t].gp = gap_position; kw[t].gl = gap_length;
+        kw[t].strands = strands;
+        kw[t].res = t == 0 ? out : calloc(nk + 1, sizeof(uint64_t));
+        kw[t].bs = calloc(bsw, sizeof(uint64_t)); kw[t].tmp = calloc(bsw, sizeof(uint64_t));
+        if (!kw[t].res || !kw[t].bs || !kw[t].tmp) { rc = -1; goto done; }
+    }
+    fa.f = fopen(path, "r");
+    if (!fa.f) { rc = -10; goto done; }
+
+    size_t used = 0; int nt = 0;
+    while (fasta_next(&fa, &hdr, &hcap, &seq, &scap, &slen)) {
+        nrec++; nbases += (long)slen;
+        int ci = regions_lookup(&R, hdr);
+        if (ci == -1) nnoreg++;
+        for (int64_t rj = 0; rj < regions_count(&R, ci); rj++) {   /* whole record, or each mask interval */
+        size_t lo, hi;
+        regions_range(&R, ci, rj, slen, &lo, &hi);
+        if (skip_nonacgt) {   /* skip mode: the whole record (or interval) is dropped if it has any non-ACGT */
+            size_t j = lo; while (j < hi && encode_base(seq[j]) != UINT64_MAX) j++;
+            if (j < hi) { nskipped++; continue; }
+        }
+        size_t i = lo;
+        while (i < hi) {
+            while (i < hi && encode_base(seq[i]) == UINT64_MAX) i++;
+            size_t a = i;
+            while (i < hi && encode_base(seq[i]) != UINT64_MAX) i++;
+            size_t b = i;                                         /* ACGT run [a, b) */
+            if (b - a < (size_t)span) { if (b > a) nshort++; continue; }
+            nacgt += (long)(b - a);
+            for (size_t ts = a; ts + span <= b; ts += (size_t)tile) {
+                size_t len = b - ts < maxlen ? b - ts : maxlen;   /* starts ts .. ts + len - span */
+                if (used + len + 1 > bufcap || nt == KBATCH_TILES) { run_kmer_batch(kw, th, nthreads, nt); used = 0; nt = 0; }
+                memcpy(buf + used, seq + ts, len); buf[used + len] = '\0';
+                tiles[nt].off = used; tiles[nt].len = len; nt++; ntiles_total++;
+                used += len + 1;
+            }
+        }
+        }   /* end of mask intervals */
+    }
+    if (nt > 0) run_kmer_batch(kw, th, nthreads, nt);
+    for (int t = 1; t < nthreads; t++)
+        for (size_t x = 0; x <= nk; x++) out[x] += kw[t].res[x];
+    cnt_out[0] = nrec; cnt_out[1] = nbases; cnt_out[2] = nacgt; cnt_out[3] = ntiles_total;
+    cnt_out[4] = nskipped; cnt_out[5] = nshort; cnt_out[6] = nnoreg;
+
+done:
+    free(R.names);
+    if (fa.f) fclose(fa.f);
+    free(fa.line); free(hdr); free(seq); free(buf); free(tiles); free(th);
+    if (kw) for (int t = 0; t < nthreads; t++) { if (t > 0) free(kw[t].res); free(kw[t].bs); free(kw[t].tmp); }
+    free(kw);
     return rc;
 }

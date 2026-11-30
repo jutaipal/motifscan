@@ -5,13 +5,15 @@ scan_genome() all motif hits in genome coordinates (whole chromosomes, scanned i
 motif_names() names of the inlined motifs
 """
 import ctypes
+import gzip
 import importlib.machinery
 import os
 
 import numpy as np
 from numpy.ctypeslib import ndpointer
 
-__all__ = ["scan_tss", "scan_genome", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
+__all__ = ["scan_tss", "scan_genome", "count_kmers", "kmer_strings", "read_regions", "motif_names",
+           "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
 
 
 def _load():
@@ -43,8 +45,14 @@ _lib.tss_scan_tss.argtypes = [_cp, ctypes.c_int, ctypes.c_long, _i32, ctypes.c_i
                               ctypes.c_int, ctypes.c_int, _u64, _i64, _f64, _long,
                               ctypes.POINTER(_vp), ctypes.POINTER(_sz), ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
 _lib.tss_scan_genome.restype = ctypes.c_int
+_REG_ARGS = [ctypes.c_char_p, ctypes.c_int, _vp, _vp, _vp, _vp, ctypes.c_int]   # names, n, off, st, en, found, invert
 _lib.tss_scan_genome.argtypes = [_cp, _i32, ctypes.c_int, _f64, _i32, ctypes.c_int, ctypes.c_int, _f64,
-                                 ctypes.POINTER(_vp), ctypes.POINTER(_sz), ctypes.POINTER(_vp), ctypes.POINTER(_sz), _long]
+                                 ctypes.POINTER(_vp), ctypes.POINTER(_sz), ctypes.POINTER(_vp), ctypes.POINTER(_sz),
+                                 _long] + _REG_ARGS
+
+_lib.tss_count_kmers.restype = ctypes.c_int
+_lib.tss_count_kmers.argtypes = [_cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, _u64, _long] + _REG_ARGS
 
 _c = np.zeros(4, np.int32)
 _lib.tss_constants(_c)
@@ -151,6 +159,121 @@ def _motif_table(sel, mot):
             "min_score": mot[:, 0].copy(), "max_score": mot[:, 1].copy(), "cutoff": mot[:, 2].copy()}
 
 
+# ---------------------------------------------------------------- region masks (BED)
+def _open_text(path):
+    return gzip.open(path, "rt") if str(path).endswith(".gz") else open(path)
+
+
+def read_regions(path, summit=None):
+    """Read a BED-like file (BED3+, narrowPeak, broadPeak; plain or .gz) -> {chrom: (starts, ends)} int64,
+    0-based half-open, unsorted. Lines starting with #, track or browser are ignored.
+    summit=N: use [summit - N, summit + N + 1) around the narrowPeak summit (column 10, offset from start);
+    lines without a summit (missing or -1) use the midpoint of the region."""
+    reg, nomid = {}, 0
+    for paths in ([path] if isinstance(path, (str, os.PathLike)) else list(path)):
+        with _open_text(paths) as f:
+            for ln, line in enumerate(f, 1):
+                if not line.strip() or line.startswith(("#", "track", "browser")):
+                    continue
+                c = line.split()
+                if len(c) < 3:
+                    raise ValueError("%s line %d: needs chrom, start, end" % (paths, ln))
+                st, en = int(c[1]), int(c[2])
+                if summit is not None:
+                    pk = int(c[9]) if len(c) >= 10 else -1
+                    if pk < 0:
+                        pk, nomid = (en - st) // 2, nomid + 1
+                    st, en = st + pk - int(summit), st + pk + int(summit) + 1
+                if en > st:
+                    reg.setdefault(c[0], ([], []))
+                    reg[c[0]][0].append(st); reg[c[0]][1].append(en)
+    out = {ch: (np.array(a, np.int64), np.array(b, np.int64)) for ch, (a, b) in reg.items()}
+    return out, nomid
+
+
+def _merge(st, en):
+    """sort and merge overlapping or touching intervals"""
+    if len(st) == 0:
+        return st, en
+    o = np.lexsort((en, st)); st, en = st[o], en[o]
+    run_end = np.maximum.accumulate(en)
+    new = np.ones(len(st), bool); new[1:] = st[1:] > run_end[:-1]
+    idx = np.flatnonzero(new)
+    return st[idx], np.maximum.reduceat(en, idx)
+
+
+def _inside(st, en, x):
+    """x lies inside one of the merged intervals [st, en)"""
+    i = np.searchsorted(st, x, "right") - 1
+    return (i >= 0) & (en[np.maximum(i, 0)] > x)
+
+
+def _subtract(st, en, xs, xe):
+    """merged intervals minus merged intervals"""
+    if len(xs) == 0 or len(st) == 0:
+        return st, en
+    pts = np.unique(np.concatenate([st, en, xs, xe]))
+    a, b = pts[:-1], pts[1:]
+    keep = _inside(st, en, a) & ~_inside(xs, xe, a)
+    return _merge(a[keep], b[keep])
+
+
+def _prepare_regions(regions, exclude, pad, summit):
+    """-> (C argument tuple, info dict, chromosome names)"""
+    none = (None, -1, None, None, None, None, 0)
+    if regions is None and exclude is None:
+        if pad or summit is not None:
+            raise ValueError("pad and summit need regions")
+        return none, {}, None, None
+    info = {}
+    inc = None
+    if regions is not None:
+        raw, nomid = read_regions(regions, summit)
+        info["regions_read"] = int(sum(len(v[0]) for v in raw.values()))
+        if summit is not None:
+            info["regions_without_summit_used_midpoint"] = nomid
+        inc = {}
+        for ch, (st, en) in raw.items():
+            if pad:
+                st, en = st - int(pad), en + int(pad)
+            st = np.maximum(st, 0)
+            inc[ch] = _merge(st, en)
+    exc = None
+    if exclude is not None:
+        raw, _ = read_regions(exclude)
+        info["exclude_read"] = int(sum(len(v[0]) for v in raw.values()))
+        exc = {ch: _merge(np.maximum(st, 0), en) for ch, (st, en) in raw.items()}
+    if inc is not None and exc is not None:
+        inc = {ch: _subtract(st, en, *exc.get(ch, (np.zeros(0, np.int64),) * 2)) for ch, (st, en) in inc.items()}
+    use, invert = (inc, 0) if inc is not None else (exc, 1)
+    use = {ch: v for ch, v in use.items() if len(v[0])}
+    names = sorted(use, key=lambda x: x.encode())
+    off = np.zeros(len(names) + 1, np.int64)
+    off[1:] = np.cumsum([len(use[n][0]) for n in names])
+    st = np.concatenate([use[n][0] for n in names]) if names else np.zeros(0, np.int64)
+    en = np.concatenate([use[n][1] for n in names]) if names else np.zeros(0, np.int64)
+    found = np.zeros(max(len(names), 1), np.int32)
+    info["mask"] = "exclude only" if invert else "regions"
+    info["mask_intervals"] = int(len(st))
+    info["excluded_bp" if invert else "mask_bp"] = int((en - st).sum())   # before clipping to sequence ends
+    keep = (off, st, en, found)   # must stay alive during the C call
+    args = (b"\0".join(n.encode() for n in names) + b"\0", len(names), off.ctypes.data, st.ctypes.data,
+            en.ctypes.data, found.ctypes.data, invert)
+    return args, info, names, keep
+
+
+def _region_summary(info, names, keep, not_in_mask):
+    if names is None:
+        return {}
+    found = keep[3][:len(names)]
+    out = dict(info)
+    missing = [n for n, f in zip(names, found) if not f]
+    out["mask_chromosomes_not_in_fasta"] = missing
+    if out["mask"] == "regions":
+        out["fasta_records_not_in_mask"] = int(not_in_mask)
+    return out
+
+
 def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=None, score_cutoffs=None,
              pos=None, window=None, threads=None, hits=False):
     """TSS-aligned motif scan of reads (same results as the tss_motif_heatmap CLI, nothing written to disk).
@@ -243,12 +366,18 @@ def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=No
 
 
 def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, score_cutoffs=None,
-                tile=10000, threads=None, sort=True):
+                tile=10000, threads=None, sort=True, regions=None, exclude=None, pad=0, summit=None):
     """Scan whole sequences (e.g. chromosomes) for motif matches.
 
     Sequences are split at non-ACGT bases (N, IUPAC codes; lowercase is uppercased) and scanned in tiles
     of `tile` bases (max 32000) with read-ahead of (max motif width - 1); each start position is scanned
     once, so results do not depend on `tile`. Cutoff arguments as in scan_tss (default frac=0.8).
+
+    regions        BED file(s) (BED3+, narrowPeak, .gz ok): only matches lying entirely inside these regions
+    exclude        BED file(s) of regions to remove (e.g. repeats, blacklist); alone = whole genome minus these
+    pad            extend each region by pad bases on both sides (before exclude is applied)
+    summit         use summit +- summit bases (narrowPeak column 10) instead of the whole region
+    Overlapping or touching regions are merged, so no position is counted twice.
 
     Returns dict: hits (GENOME_HIT_DTYPE: chrom = index into chroms, start = 0-based leftmost base of the
     match on the + strand, motif = index into motifs table, strand 0 = +, 1 = -, score = log10 ratio),
@@ -261,11 +390,12 @@ def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, sc
     nm, nth = len(sel), _threads(threads)
     if nm > 65535:
         raise ValueError("too many motifs")
+    rargs, rinfo, rnames, rkeep = _prepare_regions(regions, exclude, pad, summit)
     mot = np.zeros(nm * 3, np.float64)
-    cnt = np.zeros(4, np.dtype("l"))
+    cnt = np.zeros(5, np.dtype("l"))
     hp, hn, np_, nb = _vp(), _sz(), _vp(), _sz()
     rc = _lib.tss_scan_genome(os.fsencode(fasta), sel, nm, cut, iss, nth, tile, mot,
-                              ctypes.byref(hp), ctypes.byref(hn), ctypes.byref(np_), ctypes.byref(nb), cnt)
+                              ctypes.byref(hp), ctypes.byref(hn), ctypes.byref(np_), ctypes.byref(nb), cnt, *rargs)
     raw = _take_array(hp, hn.value * _GHIT_RAW.itemsize, _GHIT_RAW)
     namebytes = _take(np_, nb)
     if rc != 0:
@@ -276,6 +406,73 @@ def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, sc
     if sort and len(out):
         out = out[np.lexsort((out["strand"], out["motif"], out["start"], out["chrom"]))]
     chroms = [(h.split() or [""])[0] for h in namebytes.decode().split("\n")[:-1]]
-    summary = dict(zip(["records", "bases", "acgt_bases", "tiles"], (int(x) for x in cnt)))
+    summary = dict(zip(["records", "bases", "acgt_bases_scanned", "tiles"], (int(x) for x in cnt[:4])))
     summary.update(tile=tile, hits=len(out))
+    summary.update(_region_summary(rinfo, rnames, rkeep, cnt[4]))
     return {"hits": out, "chroms": chroms, "motifs": _motif_table(sel, mot.reshape(nm, 3)), "summary": summary}
+
+
+def count_kmers(fasta, k, gap_position=0, gap_length=0, both_strands=True, non_acgt="split", threads=None,
+                tile=100000, max_memory_gb=8.0, regions=None, exclude=None, pad=0, summit=None):
+    """Count gapped or ungapped k-mers in all FASTA records (reads or whole genomes), with localmax-motif's
+    count_kmers().
+
+    k              number of counted bases (k + gap_length <= 32; the table has 4^k entries)
+    gap_position   number of bases before the gap (1..k-1) when gap_length > 0, else 0
+    gap_length     number of skipped bases (0 = ungapped)
+    both_strands   also count the reverse complement of every sequence (as localmax-motif)
+    non_acgt       "split": count within ACGT runs (N, IUPAC codes break the sequence);
+                   "skip": ignore records containing any non-ACGT base (as localmax-motif)
+    tile           k-mer start positions per work unit; results do not depend on it
+    max_memory_gb  limit for the count tables (one per thread, 8 bytes x 4^k); threads are reduced to fit
+    regions        BED file(s) (BED3+, narrowPeak, .gz ok): count only k-mers lying entirely inside these regions
+    exclude        BED file(s) of regions to remove (e.g. repeats, blacklist); alone = whole genome minus these
+    pad            extend each region by pad bases on both sides (before exclude is applied)
+    summit         use summit +- summit bases (narrowPeak column 10) instead of the whole region
+    Overlapping or touching regions are merged, so no position is counted twice. With non_acgt="skip",
+    a region (or record, without regions) containing any non-ACGT base is skipped.
+
+    Returns dict: counts (uint64 array, index = 2-bit code, first base in the highest bits; see kmer_strings),
+    total (k-mers counted), summary.
+    """
+    k, gp, gl = int(k), int(gap_position), int(gap_length)
+    if k < 1 or gl < 0 or k + gl > 32:
+        raise ValueError("need k >= 1, gap_length >= 0 and k + gap_length <= 32")
+    if gl == 0 and gp != 0:
+        raise ValueError("gap_position must be 0 when gap_length is 0")
+    if gl > 0 and not 1 <= gp <= k - 1:
+        raise ValueError("gap_position must be within 1..k-1")
+    if non_acgt not in ("split", "skip"):
+        raise ValueError('non_acgt must be "split" or "skip"')
+    tile = int(tile)
+    if tile < 1:
+        raise ValueError("tile must be >= 1")
+    table = ((1 << (2 * k)) + 1) * 8
+    if table > max_memory_gb * 2 ** 30:
+        raise MemoryError("count table for k=%d needs %.1f GB (> max_memory_gb)" % (k, table / 2 ** 30))
+    nth = max(1, min(_threads(threads), int(max_memory_gb * 2 ** 30 // table)))
+    rargs, rinfo, rnames, rkeep = _prepare_regions(regions, exclude, pad, summit)
+    out = np.zeros((1 << (2 * k)) + 1, np.uint64)
+    cnt = np.zeros(7, np.dtype("l"))
+    rc = _lib.tss_count_kmers(os.fsencode(fasta), k, gp, gl, 2 if both_strands else 1, int(non_acgt == "skip"),
+                              nth, tile, out, cnt, *rargs)
+    if rc != 0:
+        raise RuntimeError("tss_count_kmers failed: %s (%s)" % (_ERR.get(rc, rc), fasta))
+    summary = dict(zip(["records", "bases", "acgt_bases_counted", "tiles", "skipped_non_acgt",
+                        "runs_shorter_than_span"], (int(x) for x in cnt[:6])))
+    summary.update(k=k, gap_position=gp, gap_length=gl, both_strands=bool(both_strands), non_acgt=non_acgt,
+                   threads=nth)
+    summary.update(_region_summary(rinfo, rnames, rkeep, cnt[6]))
+    return {"counts": out[:-1], "total": int(out[-1]), "summary": summary}
+
+
+def kmer_strings(indices, k, gap_position=0, gap_length=0):
+    """k-mer codes -> strings, as localmax-motif decode_kmer() ('n' for each gap base)."""
+    idx = np.atleast_1d(np.asarray(indices, dtype=np.uint64))
+    shifts = np.arange(2 * (k - 1), -1, -2, dtype=np.uint64)
+    bases = np.array(list("ACGT"))[((idx[:, None] >> shifts[None, :]) & np.uint64(3)).astype(np.int64)]
+    out = []
+    for row in bases:
+        s = "".join(row)
+        out.append(s[:gap_position] + "n" * gap_length + s[gap_position:] if gap_length else s)
+    return out

@@ -1,0 +1,118 @@
+"""Runnable examples for tss_motif. Creates a small synthetic data set in ./example_data (if missing) and
+runs every function on it.
+
+    python examples/run_examples.py
+
+Example files (all synthetic, random sequence):
+    genome.fa            2 chromosomes (chr1 300 kb, chr2 100 kb) with N-runs
+    reads.fa             5,000 reads of 150-400 bp, TSS position in the header as ..._pos_N (0-based)
+    peaks.narrowPeak     500 ATAC-like peaks (ENCODE narrowPeak, summit offset in column 10)
+    repeats.bed          200 "repeat" regions to exclude
+"""
+import os
+import random
+import time
+
+import numpy as np
+import tss_motif as tm
+
+D = "example_data"
+
+
+def make_data():
+    os.makedirs(D, exist_ok=True)
+    rnd = random.Random(1)
+    sp1 = "GGGGCGGGG"                                # planted SP1-like sites, so there is something to find
+    with open(os.path.join(D, "genome.fa"), "w") as f:
+        for name, L in (("chr1", 300_000), ("chr2", 100_000)):
+            s = list("".join(rnd.choice("ACGT") for _ in range(L)))
+            for _ in range(300):
+                p = rnd.randrange(L - 10); s[p:p + 9] = sp1
+            a = rnd.randrange(L - 5000); s[a:a + 5000] = "N" * 5000
+            s = "".join(s)
+            f.write(">%s\n" % name)
+            for i in range(0, L, 60):
+                f.write(s[i:i + 60] + "\n")
+    with open(os.path.join(D, "reads.fa"), "w") as f:
+        for i in range(5000):
+            L = rnd.randint(150, 400); tss = L // 2
+            s = list("".join(rnd.choice("ACGT") for _ in range(L)))
+            if rnd.random() < 0.3:                   # SP1 sites enriched just upstream of the TSS
+                p = tss - rnd.randint(20, 60); s[p:p + 9] = sp1
+            f.write(">read%d_pos_%d\n%s\n" % (i, tss, "".join(s)))
+    with open(os.path.join(D, "peaks.narrowPeak"), "w") as f:
+        for i in range(500):
+            ch, L = rnd.choice([("chr1", 300_000), ("chr2", 100_000)])
+            a = rnd.randrange(L - 2000); w = rnd.randint(150, 1500)
+            f.write("%s\t%d\t%d\tpeak%d\t100\t.\t5.0\t10.0\t8.0\t%d\n" % (ch, a, a + w, i, rnd.randrange(w)))
+    with open(os.path.join(D, "repeats.bed"), "w") as f:
+        for i in range(200):
+            ch, L = rnd.choice([("chr1", 300_000), ("chr2", 100_000)])
+            a = rnd.randrange(L - 1000)
+            f.write("%s\t%d\t%d\trepeat%d\n" % (ch, a, a + rnd.randint(50, 800), i))
+
+
+def p(path):
+    return os.path.join(D, path)
+
+
+if not os.path.exists(p("genome.fa")):
+    make_data()
+
+SP1 = "MA0079.5_SP1"
+print("tss_motif: %d motifs, e.g. %s" % (len(tm.motif_names()), tm.motif_names()[:2]))
+
+# ---------------------------------------------------------------------------- 1. TSS-aligned motif matrices
+print("\n1. scan_tss: SP1 and two other motifs around the TSS of 5,000 reads")
+t = time.time()
+r = tm.scan_tss(p("reads.fa"), posbase=0, motifs=[SP1, "MA0090.4_TEAD1", "MA0039.5_KLF4"], frac=0.85,
+                window=100, hits=True)
+print("   %.2f s; matrices %s (motifs x strands x positions), positions %d..%d"
+      % (time.time() - t, r["raw"].shape, r["positions"][0], r["positions"][-1]))
+row = r["raw"][0, 0]                                  # SP1, + strand
+best = r["positions"][np.argsort(row)[::-1][:5]]
+print("   SP1 + strand: %d hits, most hits at positions %s (planted at -60..-20)"
+      % (row.sum(), sorted(int(x) for x in best)))
+for i, name in enumerate(r["motifs"]["name"]):
+    print("   %-16s cutoff %6.3f  hits + %5d  - %5d" % (name, r["motifs"]["cutoff"][i], r["motifs"]["hits_plus"][i],
+                                                       r["motifs"]["hits_minus"][i]))
+print("   summary:", {k: r["summary"][k] for k in ("reads_total", "reads_kept", "skipped_non_ACGT")})
+print("   first hit records:", r["hits"][:3])
+
+# per-motif cutoffs: fraction for one motif, absolute log10 score for another
+r2 = tm.scan_tss(p("reads.fa"), posbase=0, motifs=[SP1, "MA0090.4_TEAD1"], frac=0.85,
+                 frac_cutoffs={"MA0090.4_TEAD1": 0.95}, score_cutoffs={SP1: 8.0})
+print("   per-motif cutoffs:", {n: round(float(c), 3) for n, c in zip(r2["motifs"]["name"], r2["motifs"]["cutoff"])})
+
+# ---------------------------------------------------------------------------- 2. genome-wide motif hits
+print("\n2. scan_genome: SP1 hits in the whole genome, then only in peaks, then peaks minus repeats")
+for label, kw in (("whole genome", {}),
+                  ("peaks", dict(regions=p("peaks.narrowPeak"))),
+                  ("peak summits +-100", dict(regions=p("peaks.narrowPeak"), summit=100)),
+                  ("peaks minus repeats", dict(regions=p("peaks.narrowPeak"), exclude=p("repeats.bed"))),
+                  ("genome minus repeats", dict(exclude=p("repeats.bed")))):
+    g = tm.scan_genome(p("genome.fa"), motifs=[SP1], frac=0.9, **kw)
+    print("   %-22s %5d hits in %7d ACGT bases scanned" % (label, len(g["hits"]), g["summary"]["acgt_bases_scanned"]))
+h = g["hits"][:3]
+print("   hit records (chrom index, 0-based start, motif index, strand, score):", h.tolist())
+print("   as BED lines:", ["%s\t%d\t%d\t%s\t%.2f\t%s" % (g["chroms"][x["chrom"]], x["start"],
+                         x["start"] + tm.motif_widths()[tm.motif_names().index(SP1)], SP1, x["score"],
+                         "+-"[x["strand"]]) for x in h])
+
+# ---------------------------------------------------------------------------- 3. k-mer counts
+print("\n3. count_kmers: 9-mers genome-wide vs in peaks, gapped k-mers")
+c_all = tm.count_kmers(p("genome.fa"), k=9)
+c_pk = tm.count_kmers(p("genome.fa"), k=9, regions=p("peaks.narrowPeak"), exclude=p("repeats.bed"))
+for name, c in (("genome", c_all), ("peaks-repeats", c_pk)):
+    top = np.argsort(c["counts"])[::-1][:3]
+    print("   %-14s total %8d k-mers, top: %s" % (name, c["total"],
+          list(zip(tm.kmer_strings(top, 9), c["counts"][top].tolist()))))
+i = int(np.flatnonzero(np.array(tm.kmer_strings(np.arange(4 ** 9), 9)) == "GGGGCGGGG")[0])
+print("   GGGGCGGGG frequency: genome %.2e, peaks %.2e" % (c_all["counts"][i] / c_all["total"],
+                                                         c_pk["counts"][i] / c_pk["total"]))
+g8 = tm.count_kmers(p("reads.fa"), k=8, gap_position=4, gap_length=3, non_acgt="skip")
+top = np.argsort(g8["counts"])[::-1][:3]
+print("   gapped 8-mers in reads (4 bases, 3-base gap, 4 bases):",
+      list(zip(tm.kmer_strings(top, 8, 4, 3), g8["counts"][top].tolist())))
+print("   summary:", {k: c_pk["summary"][k] for k in ("mask", "mask_intervals", "mask_bp", "acgt_bases_counted")})
+print("\nAll examples ran.")
