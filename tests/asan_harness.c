@@ -32,6 +32,49 @@ int main(int argc, char **argv) {
         free(ko);
     }
     printf("kmers done, last total=%ld tiles\n", kc[3]);
+    /* seeds: count signal and background (plain and gzipped input), collect, free; also k range edge cases */
+    for (int mk = 4; mk <= 6; mk += 2) {
+        void *sh = tss_seeds_new(mk - 1, mk);
+        long sc[5];
+        rc = tss_seeds_count(sh, 1, argv[3], 0, 3, sc, NULL, -1, NULL, NULL, NULL, NULL, 0);
+        rc |= tss_seeds_count(sh, 0, argv[4], 1, 2, sc, NULL, -1, NULL, NULL, NULL, NULL, 0);
+        void *so; size_t sn;
+        rc |= tss_seeds_collect(sh, 5, 0.35, 1, 1, &so, &sn);
+        printf("seeds k=%d..%d rc=%d n=%zu\n", mk - 1, mk, rc, sn);
+        tss_free(so); tss_seeds_free(sh);
+    }
+    /* seed extension: gapped and ungapped seeds, both modes, plain and gzipped input, skip and split */
+    {
+        const char *sd = "CACGTG\0ACGnnnnCG\0TGCGCA\0AAAAAAAA\0";
+        long b4[4] = {100, 200, 50, 10}, s4[4] = {500, 400, 300, 20};
+        for (int cond = 0; cond < 2; cond++) {
+            void *eh = tss_ext_new(sd, 4, b4, s4, 3);
+            long ec[5];
+            rc = tss_ext_count(eh, 1, argv[3], cond, 3, ec, NULL, -1, NULL, NULL, NULL, NULL, 0);
+            rc |= tss_ext_count(eh, 0, argv[4], 0, 2, ec, NULL, -1, NULL, NULL, NULL, NULL, 0);
+            void *eo; size_t en;
+            rc |= tss_ext_collect(eh, 5, 0.35, cond, cond, 4.0, 20.0, &eo, &en);
+            printf("extend cond=%d rc=%d records=%zu\n", cond, rc, en);
+            tss_free(eo); tss_ext_free(eh);
+        }
+    }
+    {   /* motif building: reads (legacy, skip) and long sequences with N (split, tiles) */
+        const char *seeds = "CACGTG\0GGAAnTTCC\0NNCCGGAAGTNN\0ACGTACGTACGTACGTACGT\0A\0";
+        double *mo2 = calloc(5 * 2 * 4 * 40, sizeof(double)); int wd[5]; long mt[10]; double lsf[2]; long mc[4]; int err;
+        for (int mode = 0; mode < 2; mode++) {
+            void *mh = mode ? tss_motif_data_new(argv[2], argv[2], 8, 0, 0, mc, &err, NULL, -1, NULL, NULL, NULL, NULL, 0, NULL, -1, NULL, NULL, NULL, NULL, 0)
+                            : tss_motif_data_new(argv[4], argv[3], 8, 1, 1, mc, &err, NULL, -1, NULL, NULL, NULL, NULL, 0, NULL, -1, NULL, NULL, NULL, NULL, 0);
+            if (!mh) { printf("motif data err=%d\n", err); continue; }
+            for (int mm = 0; mm < 3; mm++) {
+                rc = tss_motif_counts(mh, seeds, 5, mm, 0.0, 3, mo2, wd, mt, lsf);
+                printf("motif mode=%d mm=%d rc=%d matched=%ld lambda=%.3f\n", mode, mm, rc, mt[1], lsf[0]);
+            }
+            tss_motif_data_free(mh);
+        }
+        void *mh = tss_motif_data_new("/nonexistent", argv[3], 8, 0, 0, mc, &err, NULL, -1, NULL, NULL, NULL, NULL, 0, NULL, -1, NULL, NULL, NULL, NULL, 0);
+        printf("motif missing file: %p err=%d\n", mh, err);
+        free(mo2);
+    }
     free(sel); free(cv); free(cs); free(h); free(p); free(mo);
     return 0;
 }

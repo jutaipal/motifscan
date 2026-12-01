@@ -8,6 +8,7 @@ Example files (all synthetic, random sequence):
     reads.fa             5,000 reads of 150-400 bp, TSS position in the header as ..._pos_N (0-based)
     peaks.narrowPeak     500 ATAC-like peaks (ENCODE narrowPeak, summit offset in column 10)
     repeats.bed          200 "repeat" regions to exclude
+    background_reads.txt 5,000 random reads, one per line (background for motif mining)
 """
 import os
 import random
@@ -58,6 +59,11 @@ def p(path):
 
 if not os.path.exists(p("genome.fa")):
     make_data()
+if not os.path.exists(p("background_reads.txt")):
+    rb = random.Random(2)
+    with open(p("background_reads.txt"), "w") as f:
+        for i in range(5000):
+            f.write("".join(rb.choice("ACGT") for _ in range(rb.randint(150, 400))) + "\n")
 
 SP1 = "MA0079.5_SP1"
 print("tss_motif: %d motifs, e.g. %s" % (len(tm.motif_names()), tm.motif_names()[:2]))
@@ -115,4 +121,41 @@ top = np.argsort(g8["counts"])[::-1][:3]
 print("   gapped 8-mers in reads (4 bases, 3-base gap, 4 bases):",
       list(zip(tm.kmer_strings(top, 8, 4, 3), g8["counts"][top].tolist())))
 print("   summary:", {k: c_pk["summary"][k] for k in ("mask", "mask_intervals", "mask_bp", "acgt_bases_counted")})
+
+# ---------------------------------------------------------------------------- 4. seeds for motif mining
+print("\n4. find_seeds: local maximum k-mers in peaks vs the rest of the genome, and vs a trinucleotide model")
+for label, kw in (("peaks vs rest of genome", dict(background=p("genome.fa"), background_exclude=p("peaks.narrowPeak"))),
+                  ("peaks vs order-2 Markov", dict(background=None, markov_order=2))):
+    r = tm.find_seeds(p("genome.fa"), min_k=6, max_k=9, count_threshold=20, signal_regions=p("peaks.narrowPeak"),
+                      top=5, **kw)
+    s = r["seeds"]
+    print("   %-24s %s" % (label, [(s["kmer"][i], int(s["signal"][i]), round(float(s["excess"][i])))
+                                   for i in range(len(s["kmer"]))]))
+# ---------------------------------------------------------------------------- 5. de novo motifs
+print("\n5. autoseed: de novo motifs in the reads (SP1 sites planted in 30 %) vs random background reads")
+t0 = time.time()
+a = tm.autoseed(p("reads.fa"), p("background_reads.txt"), min_k=5, max_k=8, top_n=10, count_threshold=20)
+for m in a["motifs"]:
+    print("   %-28s seed %-12s -> %-14s TF class guess %s, sites signal %d / background %d" % (
+          m["name"], m["original_seed"], m["refined_seed"], m["tf"]["tf_name"],
+          m["refined_counts"]["signal"], m["refined_counts"]["background"]))
+print("   %d motifs, %d seeds rejected, %.1f s; first motif counts (rows A C G T):" % (
+      len(a["motifs"]), len(a["rejected"]), time.time() - t0))
+if a["motifs"]:
+    print("\n".join("      " + " ".join("%5.0f" % v for v in row) for row in a["motifs"][0]["counts"]))
+    s = tm.motif_similarity(a["motifs"][0]["counts"], a["motifs"][0]["counts"][::-1, ::-1])["gapped"]
+    print("   similarity of motif 1 to its reverse complement: %.3f" % s)
+    # a["merged_svg"] is the logo figure as text; write it yourself if you want a file
+
+# ---------------------------------------------------------------------------- 6. generative model v1
+print("\n6. generative model: fit on the reads, generate 5,000 sequences, compare with the real reads")
+if a["motifs"]:
+    M = tm.fit_generative_model(p("reads.fa"), a["motifs"], markov_order=2, null_sequences=2000)
+    G = tm.generate_sequences(M, 5000, seed=1)
+    c = tm.compare_sequences(p("reads.fa"), G, M, k_values=(2, 4, 6))
+    print("   k-mer spectrum correlation (log freq):", {k: round(v["r"], 3) for k, v in c["kmers"].items()})
+    for name, st in c["sites"].items():
+        print("   %-28s sites per sequence: real %.3f, generated %.3f" % (
+              name, st["real"]["per_sequence"], st["generated"]["per_sequence"]))
+    print("   first generated sequence:", G["sequences"][0][:60], "... sites:", G["sites"][0])
 print("\nAll examples ran.")

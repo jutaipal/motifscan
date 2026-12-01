@@ -10,6 +10,13 @@ nothing is written to disk unless you do it yourself.
 | `scan_tss` | motif hits as position x motif matrices aligned on the TSS of each read | reads with `pos_N` in the header |
 | `scan_genome` | every motif hit in genome coordinates | chromosomes, contigs, any long sequence |
 | `count_kmers` | gapped or ungapped k-mer counts | reads or genomes |
+| `find_seeds` | local maximum k-mers enriched in signal over a background or a Markov model (localmax-motif) | reads, regions, genomes |
+| `extend_seeds` | seeds extended to longer k-mers / gapped patterns (seedextender) | seeds + the same sequences |
+| `build_motifs` | PWM count matrices from IUPAC seeds, background corrected (localmax-motif motif mode) | seeds + sequences |
+| `motif_similarity` | cosine similarity of two PWMs over all (gapped) k-mers (motifsimilarity) | two matrices |
+| `autoseed` | the whole de novo motif pipeline (autoseed): seeds -> extension -> refined motifs, logos, TF guess | signal + background sequences |
+| `gc_matched_background` | genomic background windows matched to the GC and CpG content of signal regions | genome + regions |
+| `fit_generative_model`, `generate_sequences`, `compare_sequences` | generative model v1: Markov background + motif sites; real vs generated statistics | sequences + motifs |
 | region masks | restrict `scan_genome` / `count_kmers` to BED regions (peaks, promoters) and/or exclude regions (repeats, blacklist) | BED / narrowPeak files |
 
 ---
@@ -43,7 +50,7 @@ cd motifscan
 python examples/run_examples.py
 ```
 This creates a small synthetic data set in `example_data/` (a 400 kb genome, 5,000 reads, 500 narrowPeak
-peaks, 200 repeat regions) and runs every function on it in about one second. Read the script alongside this
+peaks, 200 repeat regions, 5,000 background reads) and runs every function on it in about 10 seconds. Read the script alongside this
 guide; every call below appears there.
 
 ---
@@ -66,8 +73,10 @@ same sequence, so minus-strand hits have the same coordinates as plus-strand hit
 **Coordinates.** Genome positions are 0-based; intervals are half-open `[start, end)` as in BED. A
 `scan_genome` hit at `start` covers `start .. start + width - 1`.
 
-**Sequence handling.** FASTA records may be multi-line; lowercase is treated as uppercase. Any base other than
-A/C/G/T (N, IUPAC codes) breaks the sequence: no motif or k-mer is counted across it.
+**Sequence files.** FASTA (multi-line records) or one sequence per line (as localmax-motif / autoseed `.seq`
+files), plain or gzipped (`.gz`); the format is detected from the first character. `scan_tss` needs FASTA
+(the TSS is read from the header). Lowercase is treated as uppercase. Any base other than A/C/G/T (N, IUPAC
+codes) breaks the sequence: no motif or k-mer containing it is ever counted.
 
 **Exactness.** The early-exit speed-up skips a position only when the best possible remaining score cannot reach
 the cutoff; all reported scores are computed by the original code. Results are identical with and without it
@@ -138,7 +147,7 @@ g = tm.scan_genome("hg38.fa", motifs=["MA0079.5_SP1"], frac=0.9, regions="atac_p
 |---|---|---|
 | `fasta` | | genome FASTA (any number of records) |
 | `motifs`, `frac`, `score`, `frac_cutoffs`, `score_cutoffs` | | as in `scan_tss` |
-| `regions`, `exclude`, `pad`, `summit` | none | region mask, see section 7 |
+| `regions`, `exclude`, `pad`, `summit` | none | region mask, see section 12 |
 | `tile` | 10,000 | internal work unit (1-32,000); does not change results |
 | `threads` | all CPUs | |
 | `sort` | True | sort hits by chromosome, start, motif, strand |
@@ -179,7 +188,7 @@ Uses `count_kmers()` from localmax-motif unchanged.
 | `gap_length` | 0 | skipped bases; `k + gap_length <= 32` |
 | `both_strands` | True | also count the reverse complement (as localmax-motif) |
 | `non_acgt` | "split" | "split": count within ACGT stretches; "skip": drop any record (or region) containing a non-ACGT base, as localmax-motif does for reads |
-| `regions`, `exclude`, `pad`, `summit` | none | region mask, see section 7 |
+| `regions`, `exclude`, `pad`, `summit` | none | region mask, see section 12 |
 | `threads`, `tile`, `max_memory_gb` | | each thread keeps its own table (8 bytes x 4^k); threads are reduced to fit `max_memory_gb` (default 8) |
 
 **Result**: `counts` (uint64 array of length 4^k), `total` (number of k-mers counted), `summary`.
@@ -193,9 +202,194 @@ freq = c["counts"] / c["total"]
 ```
 Memory: k = 12 needs 128 MB per table, k = 13 512 MB, k = 14 2 GB; k > 14 is impractical with direct tables.
 
-## 7. Region masks: peaks, promoters, repeats
+## 7. `find_seeds`: local maximum k-mers (seeds for motif mining)
 
-`scan_genome` and `count_kmers` accept:
+```python
+r = tm.find_seeds("peaks.fa", "background.fa", min_k=5, max_k=8, count_threshold=100)
+r = tm.find_seeds("hg38.fa.gz", "hg38.fa.gz", 6, 8, signal_regions="peaks.narrowPeak",
+                  background_exclude="peaks.narrowPeak")                       # peaks vs rest of genome
+r = tm.find_seeds("promoters.fa", None, 6, 8, markov_order=2)                    # vs trinucleotide model
+s = r["seeds"]          # columns: kmer, k, gap_position, gap_length, background, signal, excess, ...
+```
+This is localmax-motif's k-mer mode (Nitta et al. eLife 2015, Fig. S1) without the text output. Ungapped k-mers
+of length `min_k..max_k` and gapped k-mers (gaps of 1-10 bases at the centre) are counted on both strands in
+the signal and the background. A k-mer is a **local maximum** if its **excess** count
+`signal - background x (signal total / background total)` is higher than that of every k-mer within one
+substitution, shift or gap change, and, against k-mers one base longer or shorter, the longer one needs at least
+`length_cutoff` (default 0.35) of the shorter one's excess. Subtraction, not a ratio, is used throughout: ratios
+are unstable for k-mers with small background counts.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `signal`, `background` | | sequence files (FASTA or one per line, .gz ok); `background=None` needs `markov_order` |
+| `min_k`, `max_k` | 5, 8 | k-mer lengths (`max_k + 10 <= 32`; memory 2 x 41 tables of 4^k counts per k) |
+| `count_threshold` | 100 | minimum signal count |
+| `length_cutoff` | 0.35 | see above |
+| `markov_order` | none | 0, 1, 2: background = expected counts of a mono-, di- or trinucleotide Markov model, fitted on `background` if given, otherwise on the signal. Low orders model composition (GC, CpG depletion) without absorbing motifs. |
+| `signal_regions`, `background_regions`, `exclude`, `background_exclude`, `pad`, `summit` | none | region masks (section 12); `exclude` applies to both sets, `background_exclude` to the background only |
+| `non_acgt` | "split" | "split": count within ACGT stretches; "skip": drop sequences with any non-ACGT base (localmax-motif) |
+| `smooth` | False | smooth counts with their Hamming neighbours (localmax-motif mode `s`) |
+| `sort`, `top` | "signal", none | sort by signal count (as autoseed) or keep localmax-motif's order; keep the first N |
+
+Result: `seeds` (kmer with `n` for gap bases, k, gap_position, gap_length, background, signal, excess,
+shift_ratio, ic, avg_var, exp_var, as printed by localmax-motif) and `summary`.
+
+Markov background: the model is fitted on one strand; the expected both-strand count of a k-mer x is
+`positions/2 x (P(x) + P(reverse complement of x))` (a gapped k-mer's reverse complement has its gap after
+k - gap_position bases). Expected counts are computed exactly (gap bases are summed over), not simulated.
+
+Differences from the localmax-motif program: results are identical with `non_acgt="skip"` when signal and
+background have the same total, and identical in all cases with the original arithmetic (tests). The original
+multiplied the background by the scale factor truncated to an integer (e.g. 1.69 -> 1), which changes the local
+maxima when the two sets differ in size; this is fixed. Short sequences (shorter than k) no longer hang.
+
+## 8. `extend_seeds`: longer seeds (seedextender)
+
+```python
+s = tm.find_seeds("peaks.fa", "background.fa", 5, 8, top=100)
+e = tm.extend_seeds("peaks.fa", "background.fa", s, max_extension=4)
+e["best"]["kmer"]           # per seed: the extended k-mer with the most signal among local maxima (autoseed's pick)
+e["extensions"]             # every reported extension (kmer, added_length, background, signal, pattern, ...)
+```
+Each seed is extended by up to `max_extension` bases (flanks and gap filling; seedextender's move-gaps
+patterns), counting only the k-mers that contain the seed. An extension by n bases is reported if its signal
+count exceeds `count_threshold` and seed count x `length_cutoff`^n.
+
+`conditional=True` (default, new): an extension is accepted only if the added bases explain sites beyond what is
+carried over passively from the shorter k-mer: incremental excess `D = s_long - p0 x s_short`, where
+`p0 = (b_long + prior x 0.25^n) / (b_short + prior)` is the background frequency of the added bases (shrunk
+towards 0.25 per base with `prior` = 20 pseudo-observations), must reach `z` (4) standard deviations. This stops
+extension along repeat consensus sequences, where the background (genomic) has the same extension.
+`conditional=False` is the original rule (signal counts only). Use a genomic (not shuffled) background when
+repeats matter. Same region options and `non_acgt` as `find_seeds`.
+
+Differences from the seedextender program (identical results otherwise, tests): k-mers containing N are not
+counted (the program counted N as A); an alignment read past the end of the sequence (garbage in the program)
+returns no match.
+
+## 9. `build_motifs` and `motif_similarity`: PWMs from seeds
+
+```python
+r = tm.build_motifs("peaks.fa", "background.fa", ["CACGTG", "GGAAnTTCC"], mismatches=1)
+m = r["motifs"][0]
+m["counts"]          # 4 x (seed + 10) corrected counts, rows A C G T (5 flank columns each side)
+m["matched_signal"], m["matched_background"], m["lambda"], m["sizefactor"]
+
+with tm.MotifSource("peaks.fa", "background.fa") as src:      # load and encode once, then many seeds
+    for rnd in range(3):
+        res = src.build(seeds, mismatches=1, threads=8)        # seeds run in parallel
+
+tm.motif_similarity(m1["counts"], m2["counts"])["gapped"]      # 0..1
+```
+This is localmax-motif's motif mode (multinomial method, Jolma et al. Cell 2013): every site within `mismatches`
+substitutions of the IUPAC seed (each strand once) adds its bases and 5 flanking bases. The background is
+removed by **subtraction**: `counts = signal x sizefactor - lambda x background` (negative -> 0), sizefactor =
+background / signal 8-mer totals, lambda = ratio of the middle-quartile 8-mer fractions (or `lambda_`);
+`background_correction=False` gives raw signal counts. Seeds: 1-20 IUPAC characters (`n`/`N` = any base).
+Long sequences (chromosomes) are tiled internally; results are independent of tiling.
+
+`motif_similarity(a, b)` is motifsimilarity `a b gapped 6` (as used by autoseed): cosine similarity of 10^score
+over all gapped 6-mers (3 + gap + 3, every gap that fits), where score is each k-mer's best log-ratio score on
+either strand. `kmer_length=k1, second_length=k2, gapped=None` gives the ungapped comparison (`a b k1 k2`).
+
+Differences from the programs: localmax-motif counted, for reads with a match on the first-scanned strand, that
+strand twice and the other strand not at all (a reverse-complement scratch buffer was overwritten); both strands
+are now scanned once (still present in localmax-motif v0.21). Its lambda was read from uninitialised memory
+before v0.21 (fixed in the program and here). motifsimilarity returned nan for a matrix with an all-zero
+column; such a column is now 0.25 per base (`fix_zero_columns`).
+
+## 10. `autoseed`: de novo motifs
+
+```python
+r = tm.autoseed("peaks.fa", "background.fa", min_k=5, max_k=8, top_n=100, max_extension=4,
+                count_threshold=100, length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, threads=8)
+for m in r["motifs"]:
+    print(m["original_seed"], m["refined_seed"], m["tf"]["tf_name"], m["counts"].shape)
+open("logos.svg", "w").write(r["merged_svg"])        # your choice to write; autoseed() itself writes nothing
+```
+The autoseed pipeline (autoseed_v2.2.py) in memory: (1) `find_seeds`, top `top_n` local maxima by signal;
+(2) `extend_seeds`, the best extension of each; (3) refinement: PWM from the seed (`build_motifs`) -> IUPAC
+consensus with 8-20 bits of information -> new seed, until the seed repeats (at most `max_iterations` + 1
+rounds); (4) the seed-width matrix (5 flank columns removed each side) is accepted unless its gapped 6-mer
+similarity to an already accepted motif (or to one of `existing` matrices, autoseed's `-newonly`) exceeds
+`similarity_cutoff`.
+
+Result: `motifs` (name, original_seed, refined_seed, counts, wide_counts, tf = best match of autoseed's
+TF-class 6-mers, original_counts / refined_counts = matched sites and %, iterations = seed path, svg logo),
+`rejected` (seed, reason: similar / empty seed / failed to converge), `merged_svg` (autoseed's summary figure),
+`seeds`, `extensions`, `summary`.
+
+`seed_sort="excess"` ranks seeds by excess (signal - scaled background) instead of signal count; use it with
+genomic data, where abundant compositional k-mers otherwise fill the top `top_n` (not with `legacy=True`).
+
+GC/CpG-matched background for genomic regions (no files written; regions are passed as a dict):
+```python
+bg = tm.gc_matched_background("hg38.fa.gz", "promoters.bed", per_region=10, seed=1)
+bg["summary"]               # signal vs background mean GC and CpG, windows, matched in the same bin
+r = tm.autoseed("hg38.fa.gz", "hg38.fa.gz", 6, 8, top_n=60, signal_regions="promoters.bed",
+                background_regions=bg["regions"], seed_sort="excess")
+```
+For every signal region, `per_region` random genomic windows of the same length and the same GC fraction and
+CpG density (bins of 0.025 and 0.005; nearest free window otherwise) are chosen, not overlapping the signal
+regions or `exclude`. Any region option (`signal_regions`, `background_regions`, `exclude`, ...) also accepts
+such a dict `{chrom: (starts, ends)}`.
+
+Genomic data (tested on 714 chr21/22 promoters): a pooled di- or trinucleotide Markov background does not
+remove GC/CpG-island composition (heterogeneous sequences); the GC/CpG-matched background reduces it, and the
+remaining top k-mers (GGGCGGGG GC-box, GCGGnnGCGG) are promoter features, not composition. With the
+GC/CpG-matched background, `seed_sort="excess"` and the default refinement, TSS +-100 bp of the 714 promoters
+give SP1 (GGGGCGGGGC), NRF1 (GCGCATGCGC), ETS (ANCCGGAAGTNNNG) and NFY (KCKSATTGGYBGVB), plus GC repeats.
+Use large region sets (all promoters of a genome) for stable motifs.
+
+Refinement (`refine`): autoseed's consensus judged every column against 25 % per base (right for SELEX
+libraries). In genomic regions the flanks of the excess sites keep the local composition (e.g. 58 % GC), so they
+became S/V/B letters, the next seed was degenerate and the motif was lost. The default `refine="expectation"`
+(i) tests each column against the composition expected from the background matches' flanks (G-test, 3 df,
+`refine_g` = 16.27, p = 0.001; columns that do not differ become N, others are scored observed / expected),
+(ii) drops a consensus longer than 20 letters (localmax-motif would truncate it), and (iii) accepts a new seed
+only if its excess (signal sites - lambda x background sites / size factor) is at least
+`length_cutoff`^(information gain / 2 bits) x the current one (the local-maximum rule: one base more specific
+needs 0.35 x the excess, one base less specific 1 / 0.35 x); otherwise refinement stops at the current seed; (iv) the final seed must have excess >= `motif_z` (4)
+standard deviations (sd^2 = signal sites + (lambda / size factor)^2 x background sites), else "not enriched".
+`refine="autoseed"` keeps the original consensus (used by `legacy=True`). On the 80 bp promoter example the
+default gives 15 motifs (autoseed: 8).
+
+`legacy=True` reproduces localmax-motif v0.21, seedextender v1.1 and autoseed_v2.2.py exactly, remaining bugs
+included (tests compare every file autoseed writes). The default differs where the programs still have bugs:
+both strands counted once (section 9); the convergence history was shared by all seeds, so a seed stopped as soon as it reached any earlier seed's
+consensus (now per seed, and seeds are refined in parallel); extension uses the conditional rule. Example
+(50,787 promoter fragments vs shuffled, similarity cutoff 0.25): programs 8 motifs in 306 s; `legacy=True` the
+same 8 (identical files and merged SVG); default 15 motifs (with the expectation refinement below), 2 threads.
+
+## 11. Generative model (v1)
+
+```python
+mods = tm.autoseed("peaks.fa", "background.fa")["motifs"]
+M = tm.fit_generative_model("peaks.fa", mods, markov_order=2)       # measure
+G = tm.generate_sequences(M, 50000, seed=1)                           # sample (G["sequences"], G["sites"])
+N = tm.generate_sequences(M, 50000, seed=1, with_motifs=False)        # Markov-only null set
+c = tm.compare_sequences("peaks.fa", G, M)                            # what the model fails to reproduce
+c["kmers"][6]["r"], c["kmers"][6]["over"], c["sites"]
+```
+A rudimentary first version, meant to be compared with real data (by you or by an AI) and improved:
+- background: order-m Markov chain (m = 0..3; default 2 = trinucleotide), fitted on both strands. Low orders
+  model composition and CpG depletion without absorbing motifs;
+- sites: each motif's sites in the real sequences (best non-overlapping windows scoring at least `site_frac` of
+  the score range) give per-sequence site-count vectors (taken jointly, so co-occurrence is kept), positions and
+  strands. Sites expected by chance in the Markov background are subtracted: a measured site is inserted with
+  probability (real rate - chance rate) / real rate;
+- sampling: site bases from the motif's column frequencies, then the background from the Markov chain
+  conditioned on all site bases (forward-backward sampling: exact for the chain, no seams at site edges);
+- seeded (`seed`), in memory, sequences of the real length distribution or a fixed `length`.
+
+`compare_sequences` reports, real vs generated: k-mer spectra (both strands; correlation of log frequencies,
+most over/under-represented k-mers), GC, and per motif sites per sequence, strand and position histograms.
+Example above (10 motifs, 80 bp promoter fragments): site rates within 20 % of real (most within 10 %), 2-mer r = 0.99, 6-mer
+r = 0.77 (Markov-only: 0.69) - the missing 6-mer structure is what the next version should model.
+
+## 12. Region masks: peaks, promoters, repeats
+
+`scan_genome`, `count_kmers` and `find_seeds` accept:
 
 | Parameter | Meaning |
 |---|---|
@@ -258,7 +452,7 @@ Equivalent without masks: `bedtools getfasta -fi hg38.fa -bed regions.bed > regi
 
 ---
 
-## 8. Performance
+## 13. Performance
 
 Measured on one 2.3 GHz Xeon core, all 1,260 motifs, `frac=0.9`:
 
@@ -267,11 +461,16 @@ Measured on one 2.3 GHz Xeon core, all 1,260 motifs, `frac=0.9`:
 | `scan_tss`, 100,000 reads x 150 bp | 90 s per thread (45 s on 2 threads); scales with threads |
 | `scan_genome`, 2 Mb | 13 s per thread (about 5.5 h CPU for 3.1 Gb; use many threads or fewer motifs) |
 | `count_kmers`, 20 Mb, k = 12, both strands | 0.45 s (whole human genome about 1-2 min) |
+| `find_seeds`, 2 x 50,000 reads x 80 bp, k = 5-8 | 1.7 s on 2 threads (localmax-motif: 12 s) |
+| `find_seeds`, promoters vs rest of chr21+22 (79 Mb background), k = 6-8 | 13 s on 2 threads |
+| `build_motifs`, 2 x 50,000 reads x 80 bp, 1 seed, 1 mismatch | 0.1 s (localmax-motif: 0.7 s) |
+| `autoseed`, same data, defaults | 40 s on 2 threads (autoseed_v2.2.py: 306 s) |
+| `generate_sequences`, 50,000 x 80 bp, order 2 | 6.5 s |
 
 Lower cutoffs are slower (more positions pass the early exit) and give many more hits. A single motif takes
 about 1.5 min per human genome on one thread, most of it reading and encoding the FASTA.
 
-## 9. Tests
+## 14. Tests
 
 ```bash
 gcc -O3 -march=native -pthread -o /tmp/tss_cli src/tss_motif_heatmap_v2.c -lm
@@ -279,10 +478,20 @@ python tests/test_vs_cli.py /tmp/tss_cli /tmp/t1   # scan_tss == command-line pr
 python tests/test_genome.py /tmp/t2                # scan_genome == brute force, all tile sizes / threads
 python tests/test_kmers.py /tmp/t3                 # count_kmers == brute force (gaps, strands, tiles)
 python tests/test_regions.py /tmp/t4               # region masks == brute-force base mask
+gcc -O3 -pthread -o /tmp/localmax localmax-motif.c -lm   # original program (github.com/jutaipal/localmax-motif)
+python tests/test_seeds_vs_cli.py /tmp/localmax bg.seq signal.seq 5 8 100 0.35   # find_seeds == localmax-motif
+python tests/test_seeds.py signal.seq bg.seq /tmp/t5   # formats, counts, Markov model vs brute force/simulation
+gcc -O2 -pthread -o /tmp/seedextender seedextender.c -lm      # original (github.com/jutaipal/seedextender)
+python tests/test_extend_vs_cli.py /tmp/seedextender bg.seq signal.seq seeds.tsv 4 100 0.35   # extend_seeds
+python tests/test_motif_vs_cli.py /tmp/localmax bg.seq signal.seq CACGTG GGAAnTTCC   # build_motifs (legacy)
+gcc -O3 -o /tmp/motifsimilarity motifsimilarity.c -lm
+python tests/test_similarity_vs_cli.py /tmp/motifsimilarity   # motif_similarity == motifsimilarity
+python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq signal.seq   # autoseed(legacy=True) == autoseed_v2.2.py files
+python tests/test_motifs.py bg.seq signal.seq                 # tiling, lookahead, bridge sampling, seeding
 ```
-Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer.
+Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).
 
-## 10. Troubleshooting
+## 15. Troubleshooting
 
 | Problem | Cause / fix |
 |---|---|
@@ -293,7 +502,7 @@ Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under Address
 | process killed / out of memory in scans | too many hits (`hits=True`, low cutoffs, many motifs); select motifs or raise the cutoff |
 | reads missing in `scan_tss` | see `summary`: non-ACGT bases, no `pos_N`, > 1,000 bp, TSS outside read |
 
-## 11. Data sources
+## 16. Data sources
 
 20 motifs (names starting `MA`) are from JASPAR (CC BY 4.0); their original references are listed in
 `src/tss_motif_heatmap_v2.c` above the motif table. The other motifs are HT-SELEX, CAP-SELEX and

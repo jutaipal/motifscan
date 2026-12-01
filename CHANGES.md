@@ -1,0 +1,50 @@
+# Changes
+
+## v0.2 (2026-12-01)
+
+### New
+- `find_seeds`: local-maximum k-mers, ported from localmax-motif k-mer mode. Seeds are found against a background
+  file or a low-order Markov model, which can come from any genome or region set.
+- `extend_seeds`: ported from seedextender. A new conditional rule (incremental excess by subtraction, z = 4)
+  stops extension along repeat consensus sequences.
+- `build_motifs` / `MotifSource`: ported from localmax-motif motif mode (multinomial, background subtraction).
+  Seeds run in parallel, and long sequences are tiled.
+- `motif_similarity`: ported from motifsimilarity.
+- `autoseed`: the autoseed_v2.2.py pipeline, run in memory, with SVG logos and TF-class guesses.
+  - New `seed_sort="excess"`.
+  - New default `refine="expectation"`:
+    - each column is tested against the background composition;
+    - a seed may not lose excess, following the local-max rule per 2 bits;
+    - a final enrichment test is applied (`motif_z`).
+- `gc_matched_background`: GC/CpG-matched genomic background windows. Every region option also accepts these
+  in-memory regions as a dict.
+- Generative model v1 (`fit_generative_model`, `generate_sequences`, `compare_sequences`): a Markov background
+  plus measured motif sites, sampled with exact forward-backward bridge sampling, compared with real data.
+- `legacy=True` reproduces localmax-motif v0.21, seedextender v1.1 and autoseed_v2.2.py exactly. The tests check
+  every output file and the merged SVG.
+
+### Bugs found in the original programs
+
+| Program | Bug | Status in the program | tss_motif |
+|---|---|---|---|
+| localmax-motif | `.enrichment` uninitialised: lambda was garbage (~0), so motifs were not background corrected | fixed in v0.21 | fixed |
+| localmax-motif | motif mode: for reads matching on the first-scanned strand, that strand was counted twice and the other not at all (reverse-complement scratch buffer overwritten) | open | fixed (legacy mode reproduces it) |
+| localmax-motif | `-lambda` and `-noback` have no effect | open | `lambda_`, `background_correction` work |
+| localmax-motif | k-mer mode: background scale truncated to an integer when signal and background sizes differ | open | fixed (exact scale) |
+| localmax-motif | ungapped k-mers: reads shorter than k hang (unsigned underflow) | open | fixed |
+| localmax-motif | reads longer than ~480 bp overflow a 16-word buffer in motif mode | open | fixed (tiling) |
+| localmax-motif | `lowmask_ULL[-1]` read out of bounds in Localmax (value unused) | open | guarded |
+| localmax-motif | forward strand k-mers counted twice for lambda (no effect, ratio) | open | fixed |
+| localmax-motif | `Iupac_to_pwm` leaks the `canbe` array (37 bytes per seed) | open | fixed |
+| seedextender | seed counts read from columns 2-3 instead of 3-4 | fixed in v1.1 | fixed |
+| seedextender | N counted as A in k-mers | open | k-mers with N are not counted |
+| seedextender | alignment reads past the sequence end (garbage, as A on x86) | open | returns no match |
+| autoseed_v2.2.py | convergence history shared by all seeds (a seed stops when it reaches any earlier seed's consensus) | open | per seed (legacy mode reproduces it) |
+| autoseed_v2.2.py | consensus judged against 25 % per base: in GC-rich genomic regions flanks become S/V/B and motifs degenerate | design | `refine="expectation"` |
+| motifsimilarity | all-zero column gives nan | open | column set to 0.25 (`fix_zero_columns`) |
+| genint | `Nlength` used before it is set (line 622) | open | not ported |
+| genint | rejected motif instance printed as a random sequence | open | not ported |
+
+Tests: `tests/test_*_vs_cli.py` compare the library with each program; `tests/test_motifs.py`, `test_seeds.py`,
+`test_kmers.py`, `test_regions.py` and `test_genome.py` are self-tests; `tests/asan_harness.c` runs the C code
+under AddressSanitizer.

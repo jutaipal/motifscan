@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #define TSS_LIB
 #include "tss_motif_heatmap_v2.c"
+#include "seqio.c"
 
 #define NMOTIFS_ALL ((int)INLINED_MOTIFS_COUNT)
 
@@ -128,7 +129,7 @@ int tss_scan_tss(const char *path, int posbase, long force_pos,
     if (!th || !wk) { rc = -1; goto done; }
 
     R.posbase = posbase; R.force_pos = force_pos; R.potdiff = potdiff;
-    R.fa.f = fopen(path, "r");
+    R.fa.f = open_text_stream(path);   /* plain or gzipped */
     if (!R.fa.f) { rc = -10; goto done; }
 
     if (want_hits) {   /* in-memory streams replace the CLI's PREFIX_reads.tsv and per-thread part files */
@@ -346,7 +347,7 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
     GenerateMask();
 
     int rc = 0, nbuilt = 0, maxw = 0;
-    Fasta fa = {0}; char *hdr = NULL, *seq = NULL, *tmp = NULL; size_t hcap = 0, scap = 0, slen = 0;
+    SeqIn fa = {0}; char *hdr = NULL, *seq = NULL, *tmp = NULL; size_t hcap = 0, scap = 0, slen = 0;
     FILE *names = NULL; char *nbuf = NULL; size_t nsz = 0;
     uint64_t *bits = NULL; Tile *tiles = NULL; pthread_t *th = NULL; GWork *gw = NULL;
     long nrec = 0, nbases = 0, nacgt = 0, ntiles_total = 0, nnoreg = 0;
@@ -373,11 +374,10 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
         gw[t].tiles = tiles; gw[t].tile_cap = tile_cap;
     }
 
-    fa.f = fopen(path, "r");
-    if (!fa.f) { rc = -10; goto done; }
+    if (seqin_open(&fa, path)) { rc = -10; goto done; }
 
     int nt = 0;
-    while (fasta_next(&fa, &hdr, &hcap, &seq, &scap, &slen)) {
+    while (seqin_next(&fa, &hdr, &hcap, &seq, &scap, &slen)) {
         uint32_t chrom = (uint32_t)nrec++;
         fprintf(names, "%s\n", hdr);
         nbases += (long)slen;
@@ -426,9 +426,9 @@ int tss_scan_genome(const char *path, const int *sel, int nm, const double *cut_
 
 done:
     free(R.names);
-    if (fa.f) fclose(fa.f);
+    seqin_close(&fa);
     if (names) fclose(names);
-    free(nbuf); free(fa.line); free(hdr); free(seq); free(tmp);
+    free(nbuf); free(hdr); free(seq); free(tmp);
     if (gw) for (int t = 0; t < nthreads; t++) free(gw[t].out);
     free(gw); free(th); free(bits); free(tiles);
     free_motifs(motifs, nbuilt);
@@ -640,7 +640,7 @@ int tss_count_kmers(const char *path, int k, int gap_position, int gap_length, i
     int rc = 0;
     size_t nk = (size_t)1 << (2 * k), maxlen = (size_t)tile + span - 1;
     size_t bsw = (2 * maxlen + 63) / 64 + 2;
-    Fasta fa = {0}; char *hdr = NULL, *seq = NULL; size_t hcap = 0, scap = 0, slen = 0;
+    SeqIn fa = {0}; char *hdr = NULL, *seq = NULL; size_t hcap = 0, scap = 0, slen = 0;
     char *buf = malloc(KBATCH_BYTES > maxlen + 1 ? KBATCH_BYTES : maxlen + 1);
     size_t bufcap = KBATCH_BYTES > maxlen + 1 ? KBATCH_BYTES : maxlen + 1;
     KTile *tiles = malloc(sizeof(KTile) * KBATCH_TILES);
@@ -657,11 +657,10 @@ int tss_count_kmers(const char *path, int k, int gap_position, int gap_length, i
         kw[t].bs = calloc(bsw, sizeof(uint64_t)); kw[t].tmp = calloc(bsw, sizeof(uint64_t));
         if (!kw[t].res || !kw[t].bs || !kw[t].tmp) { rc = -1; goto done; }
     }
-    fa.f = fopen(path, "r");
-    if (!fa.f) { rc = -10; goto done; }
+    if (seqin_open(&fa, path)) { rc = -10; goto done; }
 
     size_t used = 0; int nt = 0;
-    while (fasta_next(&fa, &hdr, &hcap, &seq, &scap, &slen)) {
+    while (seqin_next(&fa, &hdr, &hcap, &seq, &scap, &slen)) {
         nrec++; nbases += (long)slen;
         int ci = regions_lookup(&R, hdr);
         if (ci == -1) nnoreg++;
@@ -698,9 +697,13 @@ int tss_count_kmers(const char *path, int k, int gap_position, int gap_length, i
 
 done:
     free(R.names);
-    if (fa.f) fclose(fa.f);
-    free(fa.line); free(hdr); free(seq); free(buf); free(tiles); free(th);
+    seqin_close(&fa);
+    free(hdr); free(seq); free(buf); free(tiles); free(th);
     if (kw) for (int t = 0; t < nthreads; t++) { if (t > 0) free(kw[t].res); free(kw[t].bs); free(kw[t].tmp); }
     free(kw);
     return rc;
 }
+
+#include "seeds.c"
+#include "extend.c"
+#include "motif.c"

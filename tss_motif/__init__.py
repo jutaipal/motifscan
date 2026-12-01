@@ -12,8 +12,11 @@ import os
 import numpy as np
 from numpy.ctypeslib import ndpointer
 
-__all__ = ["scan_tss", "scan_genome", "count_kmers", "kmer_strings", "read_regions", "motif_names",
-           "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
+__all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
+           "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
+           "generate_sequences", "compare_sequences", "gc_matched_background", "read_sequences", "markov_fit", "markov_expected",
+           "markov_expected_both_strands", "kmer_strings",
+           "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
 
 
 def _load():
@@ -53,6 +56,40 @@ _lib.tss_scan_genome.argtypes = [_cp, _i32, ctypes.c_int, _f64, _i32, ctypes.c_i
 _lib.tss_count_kmers.restype = ctypes.c_int
 _lib.tss_count_kmers.argtypes = [_cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                  ctypes.c_int, ctypes.c_int, _u64, _long] + _REG_ARGS
+
+_lib.tss_seeds_new.restype = _vp
+_lib.tss_seeds_new.argtypes = [ctypes.c_int, ctypes.c_int]
+_lib.tss_seeds_free.argtypes = [_vp]
+_lib.tss_seeds_nconfigs.restype = ctypes.c_int
+_lib.tss_seeds_nconfigs.argtypes = [_vp]
+_lib.tss_seeds_config.argtypes = [_vp, ctypes.c_int, _i32]
+_lib.tss_seeds_array.restype = ctypes.POINTER(ctypes.c_uint64)
+_lib.tss_seeds_array.argtypes = [_vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.tss_seeds_count.restype = ctypes.c_int
+_lib.tss_seeds_count.argtypes = [_vp, ctypes.c_int, _cp, ctypes.c_int, ctypes.c_int, _long] + _REG_ARGS
+_lib.tss_seeds_collect.restype = ctypes.c_int
+_lib.tss_seeds_collect.argtypes = [_vp, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
+                                   ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
+_lib.tss_seeds_set_legacy_scale.argtypes = [ctypes.c_int]
+_lib.tss_ext_new.restype = _vp
+_lib.tss_ext_new.argtypes = [ctypes.c_char_p, ctypes.c_int, _long, _long, ctypes.c_int]
+_lib.tss_ext_free.argtypes = [_vp]
+_lib.tss_ext_count.restype = ctypes.c_int
+_lib.tss_ext_count.argtypes = [_vp, ctypes.c_int, _cp, ctypes.c_int, ctypes.c_int, _long] + _REG_ARGS
+_lib.tss_ext_set_seed_counts.argtypes = [_vp, _long, _long]
+_lib.tss_ext_occurrences.argtypes = [_vp, _long, _long]
+_lib.tss_ext_collect.restype = ctypes.c_int
+_lib.tss_ext_collect.argtypes = [_vp, ctypes.c_long, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_double,
+                                 ctypes.c_double, ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
+
+_lib.tss_motif_data_new.restype = _vp
+_lib.tss_motif_data_new.argtypes = ([_cp, _cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, _long,
+                                     ctypes.POINTER(ctypes.c_int)] + _REG_ARGS + _REG_ARGS)
+_lib.tss_motif_data_free.argtypes = [_vp]
+_lib.tss_motif_counts.restype = ctypes.c_int
+_lib.tss_motif_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                  ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
+                                  ndpointer(np.float64, flags="C")]
 
 _c = np.zeros(4, np.int32)
 _lib.tss_constants(_c)
@@ -165,12 +202,20 @@ def _open_text(path):
 
 
 def read_regions(path, summit=None):
-    """Read a BED-like file (BED3+, narrowPeak, broadPeak; plain or .gz) -> {chrom: (starts, ends)} int64,
+    """Read a BED-like file (BED3+, narrowPeak, broadPeak; plain or .gz), or a dict {chrom: (starts, ends)},
+    -> {chrom: (starts, ends)} int64,
     0-based half-open, unsorted. Lines starting with #, track or browser are ignored.
     summit=N: use [summit - N, summit + N + 1) around the narrowPeak summit (column 10, offset from start);
     lines without a summit (missing or -1) use the midpoint of the region."""
     reg, nomid = {}, 0
-    for paths in ([path] if isinstance(path, (str, os.PathLike)) else list(path)):
+    for paths in ([path] if isinstance(path, (str, os.PathLike, dict)) else list(path)):
+        if isinstance(paths, dict):   # ADDED: in-memory regions {chrom: (starts, ends)} (e.g. gc_matched_background)
+            if summit is not None:
+                raise ValueError("summit needs a narrowPeak file")
+            for ch, (a, b) in paths.items():
+                reg.setdefault(ch, ([], []))
+                reg[ch][0].extend(np.asarray(a, np.int64).tolist()); reg[ch][1].extend(np.asarray(b, np.int64).tolist())
+            continue
         with _open_text(paths) as f:
             for ln, line in enumerate(f, 1):
                 if not line.strip() or line.startswith(("#", "track", "browser")):
@@ -476,3 +521,318 @@ def kmer_strings(indices, k, gap_position=0, gap_length=0):
         s = "".join(row)
         out.append(s[:gap_position] + "n" * gap_length + s[gap_position:] if gap_length else s)
     return out
+
+
+# ---------------------------------------------------------------- seed finding (localmax-motif)
+_SEED_REC = np.dtype([("kmer", "<u8"), ("k", "<i4"), ("gap_position", "<i4"), ("gap_length", "<i4"),
+                      ("localmax", "<i4"), ("background", "<u8"), ("signal", "<u8"), ("scale", "<f8"),
+                      ("shift_ratio", "<f8"), ("ic", "<f8"), ("avg_var", "<f8"), ("exp_var", "<f8")])
+
+
+def _markov_model(fasta, order, rargs_src, non_acgt):
+    """(state frequencies, transition matrix S x 4) of an order-m Markov chain fitted on the given strand of
+    the sequences (both-strand counts are then expected from the model and its reverse complement)"""
+    regions, exclude, pad, summit = rargs_src
+    up = count_kmers(fasta, order + 1, both_strands=False, non_acgt=non_acgt, regions=regions, exclude=exclude,
+                     pad=pad, summit=summit)["counts"].astype(float)
+    if order == 0:
+        return np.ones(1), (up / up.sum()).reshape(1, 4)
+    ctx = up.reshape(-1, 4)
+    pi = ctx.sum(axis=1)
+    rows = ctx.sum(axis=1, keepdims=True)
+    T = np.divide(ctx, rows, out=np.full_like(ctx, 0.25), where=rows > 0)
+    return pi / pi.sum(), T
+
+
+def _extend(arr, T):
+    """arr (codes, states): append one base to every code; state = last m bases"""
+    S = T.shape[0]
+    if S == 1:
+        return (arr[:, None, :] * T[0][None, :, None]).reshape(-1, 1)
+    q = S // 4
+    a = arr.reshape(arr.shape[0], 4, q)                  # state = (first base, remaining m-1 bases)
+    v = np.einsum("chl,hlb->clb", a, T.reshape(4, q, 4))  # sum over the dropped first base
+    out = np.zeros((arr.shape[0], 4, S))
+    for b in range(4):
+        out[:, b, np.arange(q) * 4 + b] = v[:, :, b]
+    return out.reshape(-1, S)
+
+
+def markov_expected(k, gap_position, gap_length, pi, T):
+    """Probability of every k-mer (2-bit code, first base highest) with gap_length unconstrained bases after
+    gap_position bases, under a Markov chain with state frequencies pi and transitions T (S x 4)."""
+    S = T.shape[0]
+    left = gap_position if gap_length else k // 2
+    right = k - left
+    L = np.asarray(pi, float).reshape(1, S)
+    for _ in range(left):
+        L = _extend(L, T)
+    M = np.zeros((S, S))                                 # one-step transitions between states
+    for s_ in range(S):
+        for b in range(4):
+            M[s_, (s_ * 4 + b) % S if S > 1 else 0] += T[s_, b]
+    G = np.linalg.matrix_power(M, gap_length)
+    R = np.eye(S)
+    for _ in range(right):
+        R = _extend(R, T)
+    R = R.sum(axis=1).reshape(S, 4 ** right)             # P(right bases | start state)
+    return ((L @ G) @ R).reshape(-1)
+
+
+def _rc_codes(k):
+    """reverse-complement code of every k-mer code"""
+    codes = np.arange(1 << (2 * k), dtype=np.int64)
+    out = np.zeros_like(codes)
+    for i in range(k):
+        out = (out << 2) | (3 - ((codes >> (2 * i)) & 3))
+    return out
+
+
+def markov_expected_both_strands(k, gap_position, gap_length, pi, T):
+    """Expected fraction of both-strand k-mer counts: (P(x) + P(reverse complement of x)) / 2, where the
+    reverse complement of a k-mer gapped after gap_position bases is gapped after k - gap_position bases."""
+    p = markov_expected(k, gap_position, gap_length, pi, T)
+    prc = p if (gap_length == 0 or k - gap_position == gap_position) else \
+        markov_expected(k, k - gap_position, gap_length, pi, T)
+    return (p + prc[_rc_codes(k)]) / 2
+
+
+def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, length_cutoff=0.35,
+               markov_order=None, signal_regions=None, background_regions=None, exclude=None,
+               background_exclude=None, pad=0, summit=None, non_acgt="split", smooth=False, background_correction=True, sort="signal",
+               top=None, all_kmers=False, threads=None, max_memory_gb=8.0, _legacy_scale=False):
+    """Local maximum k-mers (seeds) enriched in signal over background, as localmax-motif.
+
+    signal, background  sequence files: FASTA or one sequence per line, plain or .gz
+    min_k, max_k        k-mer lengths; gapped k-mers (gaps 1-10 at the centre) are included (max_k + 10 <= 32)
+    count_threshold     minimum signal count
+    length_cutoff       a longer k-mer must have at least this fraction of the shorter one's (excess) count
+    markov_order        0, 1 or 2: background = expected counts from a Markov model (mono-, di-, trinucleotide)
+                        fitted on `background` if given, otherwise on the signal itself
+    signal_regions, background_regions, exclude, pad, summit
+                        region masks as in count_kmers (exclude applies to both; pad/summit to signal_regions)
+    background_exclude  regions removed from the background only (e.g. the signal regions themselves)
+    non_acgt            "split": count within ACGT stretches (k-mers containing N are never counted);
+                        "skip": drop any sequence containing a non-ACGT base (as localmax-motif)
+    background_correction  local max on excess counts: signal - background x (signal total / background total)
+    smooth              smooth counts with Hamming neighbours (localmax-motif mode 's')
+    sort                "signal" (descending, as autoseed) or None (localmax-motif output order); top = keep first N
+
+    Returns dict: seeds (columns kmer, k, gap_position, gap_length, background, signal, excess, shift_ratio,
+    ic, avg_var, exp_var), summary.
+    """
+    min_k, max_k = int(min_k), int(max_k)
+    if not 1 <= min_k <= max_k or max_k + 10 > 32:
+        raise ValueError("need 1 <= min_k <= max_k and max_k + 10 <= 32")
+    if background is None and markov_order is None:
+        raise ValueError("give a background file and/or markov_order")
+    if markov_order is not None and int(markov_order) not in (0, 1, 2):
+        raise ValueError("markov_order must be 0, 1 or 2")
+    if non_acgt not in ("split", "skip"):
+        raise ValueError('non_acgt must be "split" or "skip"')
+    nconf = (max_k - min_k + 1) * 41
+    need = 2 * sum(((1 << (2 * k)) + 1) * 8 * 41 for k in range(min_k, max_k + 1))
+    if need > max_memory_gb * 2 ** 30:
+        raise MemoryError("count tables need %.1f GB (> max_memory_gb); lower max_k" % (need / 2 ** 30))
+    h = _lib.tss_seeds_new(min_k, max_k)
+    if not h:
+        raise MemoryError("could not allocate count tables")
+    nth = _threads(threads)
+    summary = {}
+    try:
+        cnt = np.zeros(5, np.dtype("l"))
+        keys = ["records", "bases", "acgt_bases_counted", "skipped_non_acgt", "records_not_in_mask"]
+        src = {1: (signal, (signal_regions, exclude, pad, summit))}
+        if background is not None:
+            bex = [x for x in (exclude, background_exclude) if x is not None]
+            bex = [y for x in bex for y in ([x] if isinstance(x, (str, os.PathLike, dict)) else list(x))] or None
+            src[0] = (background, (background_regions, bex, 0, None))
+        for f, (path, (rg, ex, pd, sm)) in src.items():
+            rargs, rinfo, rnames, rkeep = _prepare_regions(rg, ex, pd, sm)
+            rc = _lib.tss_seeds_count(h, f, os.fsencode(path), int(non_acgt == "skip"), nth, cnt, *rargs)
+            if rc != 0:
+                raise RuntimeError("seed counting failed: %s (%s)" % (_ERR.get(rc, rc), path))
+            part = dict(zip(keys, (int(x) for x in cnt)))
+            part.update(_region_summary(rinfo, rnames, rkeep, cnt[4]))
+            summary["signal" if f == 1 else "background"] = part
+        if markov_order is not None:                       # background = expected counts under the model
+            m = int(markov_order)
+            path, rg = src[0] if 0 in src else src[1]
+            pi, T = _markov_model(path, m, rg, non_acgt)
+            conf = np.zeros(3, np.int32)
+            for i in range(_lib.tss_seeds_nconfigs(h)):
+                _lib.tss_seeds_config(h, i, conf)
+                k, gp, gl = (int(x) for x in conf)
+                n = 1 << (2 * k)
+                sig = np.ctypeslib.as_array(_lib.tss_seeds_array(h, 1, k, gp, gl), shape=(n + 1,))
+                bg = np.ctypeslib.as_array(_lib.tss_seeds_array(h, 0, k, gp, gl), shape=(n + 1,))
+                bg[:n] = np.rint(float(sig[n]) * markov_expected_both_strands(k, gp, gl, pi, T)).astype(np.uint64)
+                bg[n] = sig[n]                             # same total -> scale 1
+            summary["background"] = {"markov_order": m, "fitted_on": "background" if 0 in src else "signal"}
+        _lib.tss_seeds_set_legacy_scale(int(bool(_legacy_scale)))
+        op, on = _vp(), _sz()
+        bc = 0 if not background_correction else (2 if smooth else 1)
+        rc = _lib.tss_seeds_collect(h, float(count_threshold), float(length_cutoff), bc, int(not all_kmers),
+                                    ctypes.byref(op), ctypes.byref(on))
+        _lib.tss_seeds_set_legacy_scale(0)
+        if rc != 0:
+            raise MemoryError("out of memory collecting seeds")
+        rec = _take_array(op, on.value * _SEED_REC.itemsize, _SEED_REC)
+    finally:
+        _lib.tss_seeds_free(h)
+    if sort == "signal":
+        rec = rec[np.argsort(-rec["signal"].astype(np.int64), kind="stable")]
+    if top is not None:
+        rec = rec[:int(top)]
+    seeds = {"kmer": [kmer_strings([r["kmer"]], int(r["k"]), int(r["gap_position"]), int(r["gap_length"]))[0]
+                      for r in rec]}
+    for f in ("k", "gap_position", "gap_length", "background", "signal"):
+        seeds[f] = rec[f].copy()
+    seeds["excess"] = rec["signal"].astype(float) - rec["background"].astype(float) * rec["scale"]
+    seeds["shift_ratio"] = np.where(rec["shift_ratio"] < 0, np.nan, rec["shift_ratio"])
+    for f in ("ic", "avg_var", "exp_var"):
+        seeds[f] = rec[f].copy()
+    if all_kmers:
+        seeds["localmax"] = rec["localmax"].astype(bool)
+    summary.update(min_k=min_k, max_k=max_k, count_threshold=count_threshold, length_cutoff=length_cutoff,
+                   seeds=len(rec))
+    return {"seeds": seeds, "summary": summary}
+
+
+# ---------------------------------------------------------------- seed extension (seedextender)
+_EXT_REC = np.dtype([("seed", "<i4"), ("added_length", "<i4"), ("hamming_max", "<i4"), ("high", "<i4"),
+                     ("localmax", "<i4"), ("no_change", "<i4"), ("background", "<i8"), ("signal", "<i8"),
+                     ("seed_signal", "<i8"), ("ic", "<f8"), ("avg_var", "<f8"), ("exp_var", "<f8"),
+                     ("var_diff", "<f8"), ("kmer", "S80"), ("pattern", "S160")])
+
+
+def _ext_patterns(gap_length, max_ext):
+    """(added_length) of every extension pattern seedextender allocates (as its move_gaps iterator)"""
+    out, add, g = [0], 0, [0, 0, 0]
+    while True:
+        while True:
+            if g[2] < add: g[2] += 1
+            elif g[1] < add: g[1] += 1; g[2] = g[1]
+            elif g[0] < add: g[0] += 1; g[1] = g[2] = g[0]
+            elif add >= max_ext: return out
+            else: add += 1; g = [0, 0, 0]
+            if g[2] - g[0] < gap_length or (g[2] - g[0] == gap_length and g[1] == g[0]): break
+        out.append(add)
+
+
+def _parse_seed(s):
+    s = str(s)
+    core = s.replace("n", "").replace("N", "")
+    if not core or any(c not in "ACGT" for c in core):
+        raise ValueError("seed must be ACGT with an optional block of n: %r" % s)
+    gaps = [i for i, c in enumerate(s) if c in "nN"]
+    if gaps and (gaps[-1] - gaps[0] + 1 != len(gaps) or gaps[0] == 0 or gaps[-1] == len(s) - 1):
+        raise ValueError("seed gap must be one internal block of n: %r" % s)
+    return s.replace("N", "n"), len(gaps)
+
+
+def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100, length_cutoff=0.35,
+                 conditional=True, z=4.0, prior=20.0, robust=False, signal_regions=None, background_regions=None,
+                 exclude=None, background_exclude=None, pad=0, summit=None, non_acgt="split", threads=None,
+                 max_memory_gb=8.0):
+    """Extend seeds by up to max_extension bases (flanks and gap filling), as seedextender.
+
+    seeds           find_seeds() result, or a list of seed k-mers (ACGT, optional internal block of n)
+    signal, background  sequence files (FASTA or one per line, .gz ok); background should be genomic (not
+                    shuffled) when repeats matter
+    count_threshold extensions with more signal counts than this are reported
+    length_cutoff   an extension by n bases needs > seed count x length_cutoff^n (and, among longer/shorter
+                    k-mers, the same fraction as in find_seeds)
+    conditional     True: accept an extension only if its added bases explain sites beyond passive carry-over
+                    from the shorter k-mer (incremental excess >= z x noise; background frequencies shrunk towards
+                    0.25 per base with `prior` pseudo-observations). Stops extension along repeat consensus.
+                    False: seedextender's original rule (signal counts only).
+    robust          seedextender's robust option (competitor counts + sqrt(count)); not used when conditional
+    region options, non_acgt, threads   as find_seeds (k-mers containing N are never counted)
+
+    Returns dict: extensions (every reported extension: seed, kmer, added_length, background, signal,
+    seed_signal, pattern, ic, avg_var, exp_var, hamming_max, high, localmax, no_change), best (per seed: the
+    local maximum with the most signal counts, as autoseed picks it), summary.
+    """
+    if isinstance(seeds, dict):
+        t = seeds["seeds"] if "seeds" in seeds else seeds
+        names, bgc, sgc = list(t["kmer"]), np.asarray(t["background"], np.int64), np.asarray(t["signal"], np.int64)
+        have_counts = True
+    else:
+        names = [seeds] if isinstance(seeds, str) else list(seeds)
+        bgc = sgc = np.zeros(len(names), np.int64)
+        have_counts = False
+    if not names:
+        raise ValueError("no seeds")
+    if not 1 <= int(max_extension) <= 12:
+        raise ValueError("max_extension must be within 1..12")
+    parsed = [_parse_seed(x) for x in names]
+    need = 0
+    for sname, gl in parsed:
+        need += 2 * 8 * sum(4 ** a for a in _ext_patterns(gl, int(max_extension)))
+        if len(sname) + int(max_extension) > 40:
+            raise ValueError("seed + extension too long: %s" % sname)
+    if need > max_memory_gb * 2 ** 30:
+        raise MemoryError("extension tables need %.1f GB (> max_memory_gb); use fewer seeds or a shorter max_extension"
+                          % (need / 2 ** 30))
+    if non_acgt not in ("split", "skip"):
+        raise ValueError('non_acgt must be "split" or "skip"')
+    blob = b"\0".join(s.encode() for s, _ in parsed) + b"\0"
+    h = _lib.tss_ext_new(blob, len(parsed), np.ascontiguousarray(bgc, np.dtype("l")),
+                         np.ascontiguousarray(sgc, np.dtype("l")), int(max_extension))
+    if not h:
+        raise MemoryError("could not allocate extension tables")
+    nth = _threads(threads)
+    summary = {}
+    try:
+        cnt = np.zeros(5, np.dtype("l"))
+        keys = ["records", "bases", "acgt_bases_counted", "skipped_non_acgt", "records_not_in_mask"]
+        bex = [x for x in (exclude, background_exclude) if x is not None]
+        bex = [y for x in bex for y in ([x] if isinstance(x, (str, os.PathLike, dict)) else list(x))] or None
+        for f, path, rg, ex, pd, sm in ((1, signal, signal_regions, exclude, pad, summit),
+                                        (0, background, background_regions, bex, 0, None)):
+            rargs, rinfo, rnames, rkeep = _prepare_regions(rg, ex, pd, sm)
+            rc = _lib.tss_ext_count(h, f, os.fsencode(path), int(non_acgt == "skip"), nth, cnt, *rargs)
+            if rc != 0:
+                raise RuntimeError("extension counting failed: %s (%s)" % (_ERR.get(rc, rc), path))
+            part = dict(zip(keys, (int(x) for x in cnt)))
+            part.update(_region_summary(rinfo, rnames, rkeep, cnt[4]))
+            summary["signal" if f == 1 else "background"] = part
+        ob = np.zeros(len(parsed), np.dtype("l")); os_ = np.zeros(len(parsed), np.dtype("l"))
+        _lib.tss_ext_occurrences(h, ob, os_)
+        if not have_counts:
+            _lib.tss_ext_set_seed_counts(h, ob, os_)
+        op, on = _vp(), _sz()
+        rc = _lib.tss_ext_collect(h, int(count_threshold), float(length_cutoff), int(bool(robust)),
+                                  int(bool(conditional)), float(z), float(prior), ctypes.byref(op), ctypes.byref(on))
+        if rc != 0:
+            raise MemoryError("out of memory collecting extensions")
+        rec = _take_array(op, on.value * _EXT_REC.itemsize, _EXT_REC)
+    finally:
+        _lib.tss_ext_free(h)
+    ext = {"seed": [parsed[i][0] for i in rec["seed"]],
+           "kmer": [x.decode() for x in rec["kmer"]],
+           "pattern": [x.decode().strip() for x in rec["pattern"]]}
+    for f in ("added_length", "background", "signal", "seed_signal", "ic", "avg_var", "exp_var"):
+        ext[f] = rec[f].copy()
+    for f in ("hamming_max", "high", "localmax", "no_change"):
+        ext[f] = rec[f].astype(bool)
+    best = {"seed": [], "kmer": [], "background": [], "signal": [], "no_change": []}
+    for i, (sname, _) in enumerate(parsed):
+        idx = np.flatnonzero((rec["seed"] == i) & (rec["localmax"] == 1))
+        if len(idx) == 0:
+            continue
+        j = idx[np.argmax(rec["signal"][idx])]                     # autoseed: highest signal among local maxima
+        best["seed"].append(sname); best["kmer"].append(ext["kmer"][j])
+        best["background"].append(int(rec["background"][j])); best["signal"].append(int(rec["signal"][j]))
+        best["no_change"].append(bool(rec["no_change"][j]))
+    summary.update(seeds=len(parsed), max_extension=int(max_extension), conditional=bool(conditional),
+                   seed_occurrences_signal=os_.tolist(), seed_occurrences_background=ob.tolist())
+    return {"extensions": ext, "best": best, "summary": summary}
+
+
+from .similarity import motif_similarity                                    # noqa: E402
+from .autoseed import MotifSource, build_motifs, autoseed, predict_tf, svg_logo, merged_svg   # noqa: E402
+from .generate import (fit_generative_model, generate_sequences, compare_sequences, read_sequences,  # noqa: E402
+                       markov_fit)
+from .background import gc_matched_background                               # noqa: E402
