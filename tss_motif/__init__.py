@@ -14,7 +14,7 @@ from numpy.ctypeslib import ndpointer
 
 __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
            "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
-           "generate_sequences", "compare_sequences", "gc_matched_background", "read_sequences", "markov_fit", "markov_expected",
+           "generate_sequences", "compare_sequences", "gc_matched_background", "set_soft_mask", "get_soft_mask", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
 
@@ -829,6 +829,21 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
     summary.update(seeds=len(parsed), max_extension=int(max_extension), conditional=bool(conditional),
                    seed_occurrences_signal=os_.tolist(), seed_occurrences_background=ob.tolist())
     return {"extensions": ext, "best": best, "summary": summary}
+
+
+_lib.tss_set_softmask.argtypes = [ctypes.c_int]
+_SOFT_MASK = [False]
+
+
+def set_soft_mask(on=True):
+    """Soft mask: if on, lowercase bases (repeats in soft-masked genomes such as UCSC/Ensembl hg38) are read as N
+    by every function (k-mers containing them are not counted, scans skip them). Off by default."""
+    _lib.tss_set_softmask(int(bool(on)))
+    _SOFT_MASK[0] = bool(on)
+
+
+def get_soft_mask():
+    return _SOFT_MASK[0]
 
 
 from .similarity import motif_similarity                                    # noqa: E402

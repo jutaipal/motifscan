@@ -707,3 +707,5 @@ done:
 #include "seeds.c"
 #include "extend.c"
 #include "motif.c"
+
+void tss_set_softmask(int on) { seq_softmask = on ? 1 : 0; }   /* lowercase bases read as N */

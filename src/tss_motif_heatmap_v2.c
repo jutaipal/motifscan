@@ -463,6 +463,7 @@ static void ensure_cap(char **buf, size_t *cap, size_t need)
 }
 
 /* returns 1 if a record was read, 0 at EOF. Sequence is uppercased, whitespace removed. */
+static int seq_softmask = 0;   /* ADDED: 1 = lowercase (soft-masked) bases read as N */
 static int fasta_next(Fasta *fa, char **hdr, size_t *hcap, char **seq, size_t *scap, size_t *slen)
 {
     ssize_t n;
@@ -484,7 +485,7 @@ static int fasta_next(Fasta *fa, char **hdr, size_t *hcap, char **seq, size_t *s
         for (ssize_t i = 0; i < n; i++) {
             unsigned char c = (unsigned char)fa->line[i];
             if (isspace(c)) continue;
-            (*seq)[(*slen)++] = (char)toupper(c);
+            (*seq)[(*slen)++] = (char)(seq_softmask && islower(c) ? 'N' : toupper(c));   /* CHANGED: soft mask */
         }
     }
     (*seq)[*slen] = '\0';

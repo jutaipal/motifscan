@@ -18,6 +18,9 @@
     - a final enrichment test is applied (`motif_z`).
 - `gc_matched_background`: GC/CpG-matched genomic background windows. Every region option also accepts these
   in-memory regions as a dict.
+- `gc_matched_background(match="dinucleotide", candidate_regions=...)`: whole dinucleotide composition matched,
+  windows optionally taken from a region set (e.g. open chromatin of other cell types).
+- `set_soft_mask(True)`: lowercase (soft-masked repeat) bases are read as N by every function.
 - Generative model v1 (`fit_generative_model`, `generate_sequences`, `compare_sequences`): a Markov background
   plus measured motif sites, sampled with exact forward-backward bridge sampling, compared with real data.
 - `legacy=True` reproduces localmax-motif v0.21, seedextender v1.1 and autoseed_v2.2.py exactly. The tests check

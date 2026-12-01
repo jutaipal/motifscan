@@ -63,7 +63,7 @@ static int seqin_next(SeqIn *s, char **hdr, size_t *hcap, char **seq, size_t *sc
         for (ssize_t i = 0; i < n; i++) {
             unsigned char c = (unsigned char)s->fa.line[i];
             if (isspace(c)) continue;
-            (*seq)[(*slen)++] = (char)toupper(c);
+            (*seq)[(*slen)++] = (char)(seq_softmask && islower(c) ? 'N' : toupper(c));
         }
         (*seq)[*slen] = '\0';
         if (*slen == 0) continue;             /* empty lines are skipped */

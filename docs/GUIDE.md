@@ -331,7 +331,14 @@ r = tm.autoseed("hg38.fa.gz", "hg38.fa.gz", 6, 8, top_n=60, signal_regions="prom
 ```
 For every signal region, `per_region` random genomic windows of the same length and the same GC fraction and
 CpG density (bins of 0.025 and 0.005; nearest free window otherwise) are chosen, not overlapping the signal
-regions or `exclude`. Any region option (`signal_regions`, `background_regions`, `exclude`, ...) also accepts
+regions or `exclude`. `match="dinucleotide"` matches the whole dinucleotide composition (10 strand-collapsed
+dinucleotide frequencies; nearest unused windows within the neighbouring GC/CpG bins). `candidate_regions`
+takes the windows from a region set (centred on each region, e.g. DHS of other cell types) instead of random
+genomic positions; the composition can then only be matched as far as the set contains such regions (see
+`summary`: GC, CpG, `dinucleotide_max_abs_diff`).
+
+Soft mask: `tm.set_soft_mask(True)` makes every function read lowercase bases (repeats in soft-masked genomes
+such as UCSC/Ensembl hg38) as N, so k-mers in repeats are not counted (also used by `gc_matched_background`). Any region option (`signal_regions`, `background_regions`, `exclude`, ...) also accepts
 such a dict `{chrom: (starts, ends)}`.
 
 Genomic data (tested on 714 chr21/22 promoters): a pooled di- or trinucleotide Markov background does not
