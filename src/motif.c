@@ -113,7 +113,7 @@ return(0);
 short int Multinomial_add_to_pwm_from_bitstream(struct count_pwm *p, struct normalized_pwm *qp,
                                               short int match_position, double score, double cut_off,
                                               uint64_t *bitstream, uint64_t *temp_bitstream, size_t sequence_length,
-                                              struct normalized_pwm *background_pwm) {
+                                              struct normalized_pwm *background_pwm, double weight) {   /* CHANGED: weight */
     
     //printf("\nDebugging add_to_pwm: seq_length=%zu, match_position=%d, pwm width=%d\n", sequence_length, match_position, (*p).width);
     
@@ -180,9 +180,9 @@ short int Multinomial_add_to_pwm_from_bitstream(struct count_pwm *p, struct norm
                 // printf("\nAdding nucleotide %c to PWM position %i, shifted match %i", "ACGT"[nucleotide], pwm_position, shifted_match_position);
 
                 #ifdef __clang__
-                __atomic_add_fetch(&((*p).incidence[nucleotide][pwm_position]), 1.0, __ATOMIC_SEQ_CST);
+                __atomic_add_fetch(&((*p).incidence[nucleotide][pwm_position]), weight, __ATOMIC_SEQ_CST);   /* CHANGED: was 1.0 */
                 #else
-                (*p).incidence[nucleotide][pwm_position] += 1.0; // NOT SAFE FOR MULTITHREADING IF ADDED
+                (*p).incidence[nucleotide][pwm_position] += weight; // NOT SAFE FOR MULTITHREADING IF ADDED  (CHANGED: was 1.0)
                 #endif
 
                 pwm_position--;
@@ -219,19 +219,61 @@ short int Multinomial_add_to_pwm_from_bitstream(struct count_pwm *p, struct norm
 /* ========================================================================================================
    NEW CODE: data handle, counting, lambda, output
    ======================================================================================================== */
-typedef struct { size_t woff, len, own_lo, own_hi; } MTile;   /* own: match starts (forward coordinates) */
+typedef struct { size_t woff, len, own_lo, own_hi, coff; } MTile;   /* own: match starts (forward coordinates);
+                                                                       coff: forward bases (0-3) in codes[] */
 typedef struct {
     MTile *tiles[2]; int ntiles[2]; uint64_t *fw[2], *rv[2]; size_t maxlen;
     uint64_t *kc[2]; int kl; long reads[2]; int legacy;
+    uint8_t *codes[2]; size_t ccap[2], cused[2];
+    double dr[4][4];        /* dinucleotide correction P(x) P(y) / P(xy), background, both strands */
+    double gp[4][4];        /* dinucleotide probabilities of the correction model (background or user table) */
+    float *tcnt[2];         /* per tile: dinucleotide counts of the tile core, both strands [ntiles][16] */
+    double *tdr[2];         /* per tile: local factors [ntiles][16] (tss_motif_set_dinuc) */
 } MotifData;
 
 static void mm_free(MotifData *d)
 {
     if (!d) return;
-    for (int f = 0; f < 2; f++) { free(d->tiles[f]); free(d->fw[f]); free(d->rv[f]); free(d->kc[f]); }
+    for (int f = 0; f < 2; f++) { free(d->tiles[f]); free(d->fw[f]); free(d->rv[f]); free(d->kc[f]); free(d->codes[f]);
+                                  free(d->tcnt[f]); free(d->tdr[f]); }
     free(d);
 }
 void tss_motif_data_free(void *h) { mm_free(h); }
+
+/* factors P(x) P(y) / P(xy) from dinucleotide probabilities p[16] (1 where P(xy) = 0) */
+static void mm_factors(const double *p, double *out)
+{
+    double px[4] = {0};
+    for (int x = 0; x < 4; x++) for (int y = 0; y < 4; y++) px[x] += p[x * 4 + y];
+    for (int x = 0; x < 4; x++) for (int y = 0; y < 4; y++)
+        out[x * 4 + y] = p[x * 4 + y] > 0 ? px[x] * px[y] / p[x * 4 + y] : 1.0;
+}
+
+/* ADDED: correction model. table[16] = dinucleotide counts or frequencies (first base * 4 + second; NULL = the
+   background sequences, both strands). Local factors per tile: P_local(xy) = (n_xy + prior * P(xy)) / (N + prior),
+   n = dinucleotides of the tile core (the region or read; long sequences: 30 kb tiles), both strands. */
+void tss_motif_set_dinuc(void *h, const double *table, double prior)
+{
+    MotifData *d = h;
+    double p[16] = {0}, tot = 0;
+    if (table) for (int i = 0; i < 16; i++) { p[i] = table[i] > 0 ? table[i] : 0; tot += p[i]; }
+    else
+        for (int ti = 0; ti < d->ntiles[0]; ti++)
+            for (int i = 0; i < 16; i++) { p[i] += d->tcnt[0][(size_t)ti * 16 + i]; tot += d->tcnt[0][(size_t)ti * 16 + i]; }
+    for (int i = 0; i < 16; i++) p[i] = tot > 0 ? p[i] / tot : 1.0 / 16;
+    double f[16];
+    mm_factors(p, f);
+    for (int x = 0; x < 4; x++) for (int y = 0; y < 4; y++) { d->dr[x][y] = f[x * 4 + y]; d->gp[x][y] = p[x * 4 + y]; }
+    if (prior < 0) prior = 0;
+    for (int fi = 0; fi < 2; fi++)
+        for (int ti = 0; ti < d->ntiles[fi]; ti++) {
+            const float *c = d->tcnt[fi] + (size_t)ti * 16;
+            double n = 0, q[16];
+            for (int i = 0; i < 16; i++) n += c[i];
+            for (int i = 0; i < 16; i++) q[i] = (n + prior) > 0 ? (c[i] + prior * p[i]) / (n + prior) : p[i];
+            mm_factors(q, d->tdr[fi] + (size_t)ti * 16);
+        }
+}
 
 /* adds one sequence (ACGT only) to file f: tiles (fwd + reverse complement bitstreams) and k-mer counts */
 static int mm_add_sequence(MotifData *d, int f, const char *s, size_t len, size_t *tcap, size_t *wcap, size_t *wused,
@@ -278,6 +320,13 @@ static int mm_add_sequence(MotifData *d, int f, const char *s, size_t len, size_
             if (!nf || !nr) return -1;
             d->rv[f] = nr; *wcap = nc;
         }
+        while (d->cused[f] + tl > d->ccap[f]) {                    /* forward bases for the dinucleotide weights */
+            size_t nc = d->ccap[f] ? d->ccap[f] * 2 : (1u << 20);
+            uint8_t *nb = realloc(d->codes[f], nc);
+            if (!nb) return -1;
+            d->codes[f] = nb; d->ccap[f] = nc;
+        }
+        for (size_t i = 0; i < tl; i++) d->codes[f][d->cused[f] + i] = (uint8_t)encode_base(s[a + i]);
         char *c = malloc(tl + 1);
         if (!c) return -1;
         memcpy(c, s + a, tl); c[tl] = '\0';
@@ -288,7 +337,8 @@ static int mm_add_sequence(MotifData *d, int f, const char *s, size_t len, size_
         memcpy(rv, fw, sizeof(uint64_t) * words);
         reverse_complement_bitstream(rv, *tmp, tl);      /* as the consumer: reverse complement of the bitstream */
         free(c);
-        d->tiles[f][d->ntiles[f]++] = (MTile){ *wused, tl, lo - a, hi - a };
+        d->tiles[f][d->ntiles[f]++] = (MTile){ *wused, tl, lo - a, hi - a, d->cused[f] };
+        d->cused[f] += tl;
         *wused += words;
         if (tl > d->maxlen) d->maxlen = tl;
     }
@@ -350,6 +400,22 @@ void *tss_motif_data_new(const char *bg_path, const char *sig_path, int kmer_len
     }
     free(tmp); free(hdr); free(seq);
     if (*err) { mm_free(d); return NULL; }
+    /* ADDED: dinucleotide counts per tile core (both strands; cores do not overlap) for both files; the
+       background (file 0) total is the default correction model (tss_motif_set_dinuc) */
+    for (int f = 0; f < 2; f++) {
+        d->tcnt[f] = calloc((size_t)(d->ntiles[f] ? d->ntiles[f] : 1) * 16, sizeof(float));
+        d->tdr[f] = calloc((size_t)(d->ntiles[f] ? d->ntiles[f] : 1) * 16, sizeof(double));
+        if (!d->tcnt[f] || !d->tdr[f]) { *err = -1; mm_free(d); return NULL; }
+        for (int ti = 0; ti < d->ntiles[f]; ti++) {
+            MTile *T = &d->tiles[f][ti];
+            const uint8_t *cc = d->codes[f] + T->coff;
+            float *c = d->tcnt[f] + (size_t)ti * 16;
+            for (size_t j = T->own_lo; j < T->own_hi && j + 1 < T->len; j++) {
+                c[cc[j] * 4 + cc[j + 1]] += 1; c[(3 - cc[j + 1]) * 4 + (3 - cc[j])] += 1;
+            }
+        }
+    }
+    tss_motif_set_dinuc(d, NULL, 200.0);
     return d;
 }
 
@@ -384,7 +450,7 @@ static void mm_lambda(MotifData *d, double lambda_in, double *lambda_out, double
 
 typedef struct {
     MotifData *d; const char *const *seeds; int nseeds; int multinomial; atomic_int *next;
-    double *out; int *width; long *matched; int err;
+    double *out; int *width; long *matched; int err; int dinuc;
 } MWork;
 
 #define MM_OUTW 40     /* MAX_WIDTH_OF_PWM: output columns per seed */
@@ -422,13 +488,13 @@ static void *mm_worker(void *arg)
                     if (n1) {
                         matched += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, R, scratch, T->len, NULL);
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, R, scratch, T->len, NULL, 1.0);
                     }
                     uint64_t *second = n1 ? R : A;
                     if (Findpwmmatch_from_bitstream(&qp, cutoff, second, T->len, &m, la)) {
                         matched += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, second, scratch, T->len, NULL);
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, second, scratch, T->len, NULL, 1.0);
                     }
                 } else {
                     for (int s = 0; s < 2; s++) {
@@ -439,7 +505,17 @@ static void *mm_worker(void *arg)
                             size_t start = s ? T->len - p - qp.width : p;   /* forward-strand start */
                             if (start < T->own_lo || start >= T->own_hi) continue;
                             matched++;
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, bs, scratch, T->len, NULL);
+                            double wt = 1.0;               /* dinucleotide correction: site + 5 flanking bases */
+                            if (w->dinuc) {                /* 1: site + flanks, 2: site, 3: site, local model */
+                                const uint8_t *cc = d->codes[f] + T->coff;
+                                size_t fl = w->dinuc == 1 ? FLANK_WIDTH : 0;
+                                size_t s0 = start >= fl ? start - fl : 0;
+                                size_t s1 = start + qp.width + fl; if (s1 > T->len) s1 = T->len;
+                                const double *lf = d->tdr[f] + (size_t)t * 16;
+                                if (w->dinuc == 3) for (size_t j = s0; j + 1 < s1; j++) wt *= lf[cc[j] * 4 + cc[j + 1]];
+                                else for (size_t j = s0; j + 1 < s1; j++) wt *= d->dr[cc[j]][cc[j + 1]];
+                            }
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, bs, scratch, T->len, NULL, wt);
                         }
                     }
                 }
@@ -467,7 +543,7 @@ out:
    width[nseeds] = seed width + 11 (column 0 unused, as printed by the program from column 1).
    lambda_sf [2] = lambda, size factor (corrected signal = signal * size factor - lambda * background). */
 int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomial, double lambda_in, int nthreads,
-                     double *out, int *width, long *matched, double *lambda_sf)
+                     double *out, int *width, long *matched, double *lambda_sf, int dinuc)
 {
     MotifData *d = h;
     if (!d || nseeds < 1 || multinomial < 0 || nthreads < 1) return -2;
@@ -476,7 +552,8 @@ int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomia
     if (!seeds || !mw || !th) { free(seeds); free(mw); free(th); return -1; }
     for (int i = 0; i < nseeds; i++) { seeds[i] = seeds_blob; seeds_blob += strlen(seeds_blob) + 1; }
     atomic_int next; atomic_store(&next, 0);
-    for (int t = 0; t < nthreads; t++) mw[t] = (MWork){ d, seeds, nseeds, multinomial, &next, out, width, matched, 0 };
+    for (int t = 0; t < nthreads; t++) mw[t] = (MWork){ d, seeds, nseeds, multinomial, &next, out, width, matched, 0,
+                                                         d->legacy ? 0 : dinuc };
     int started = start_threads(th, nthreads, mm_worker, mw, sizeof(MWork));
     if (started == 0) mm_worker(&mw[0]);
     for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
@@ -488,3 +565,5 @@ int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomia
 }
 
 void tss_motif_reads(void *h, long *out) { MotifData *d = h; out[0] = d->reads[0]; out[1] = d->reads[1]; }
+
+void tss_motif_dinuc_table(void *h, double *out) { MotifData *d = h; for (int x = 0; x < 4; x++) for (int y = 0; y < 4; y++) out[x * 4 + y] = d->dr[x][y]; }

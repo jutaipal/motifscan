@@ -5,6 +5,12 @@
 First complete release: motif scanning, k-mer counting, de novo motif mining and the generative model v1.
 
 ### New
+- `attribution_motifs`: de novo motifs from model attributions (DeepLIFT / DeepSHAP / ISM; chromBPNet .h5 via
+  `load_attributions`) without seqlet clustering: high-attribution windows are the signal, the rest of the same
+  sequences the background, autoseed runs unchanged; sign="negative" / "both" for repressor motifs;
+  `count_threshold` scaled to the signal size, `min_fold` 2; optional `model=` gives each motif's in silico
+  effect (consensus planted in shuffled sequences, as Sahu et al. 2022) and a model-derived matrix. C input can
+  now be in memory ("mem:" paths, `tss_mem_register`).
 - `find_seeds`: local-maximum k-mers, ported from localmax-motif k-mer mode. Seeds are found against a background
   file or a low-order Markov model, which can come from any genome or region set.
 - `extend_seeds`: ported from seedextender. A new conditional rule (incremental excess by subtraction, z = 4)

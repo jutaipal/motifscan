@@ -17,8 +17,34 @@ static ssize_t gz_read_cb(void *c, char *b, size_t n)
 static int gz_close_cb(void *c) { return gzclose((gzFile)c) == Z_OK ? 0 : -1; }
 #endif
 
+/* ADDED: in-memory inputs, path "mem:NAME" (registered with tss_mem_register; the caller keeps the buffer alive) */
+#define MEM_MAX 64
+static struct { char name[64]; const char *buf; size_t len; } mem_in[MEM_MAX];
+int tss_mem_register(const char *name, const char *buf, long len)
+{
+    int free_i = -1;
+    for (int i = 0; i < MEM_MAX; i++) {
+        if (mem_in[i].buf && strcmp(mem_in[i].name, name) == 0) { free_i = i; break; }
+        if (!mem_in[i].buf && free_i < 0) free_i = i;
+    }
+    if (free_i < 0 || strlen(name) >= sizeof mem_in[0].name) return -1;
+    snprintf(mem_in[free_i].name, sizeof mem_in[0].name, "%s", name);
+    mem_in[free_i].buf = buf; mem_in[free_i].len = (size_t)len;
+    return 0;
+}
+void tss_mem_unregister(const char *name)
+{
+    for (int i = 0; i < MEM_MAX; i++) if (mem_in[i].buf && strcmp(mem_in[i].name, name) == 0) mem_in[i].buf = NULL;
+}
+
 static FILE *open_text_stream(const char *path)
 {
+    if (strncmp(path, "mem:", 4) == 0) {      /* ADDED */
+        for (int i = 0; i < MEM_MAX; i++)
+            if (mem_in[i].buf && strcmp(mem_in[i].name, path + 4) == 0)
+                return mem_in[i].len ? fmemopen((void *)mem_in[i].buf, mem_in[i].len, "r") : NULL;
+        return NULL;
+    }
     gzFile g = gzopen(path, "rb");
     if (!g) return NULL;
     gzbuffer(g, 1 << 18);

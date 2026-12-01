@@ -16,7 +16,8 @@ __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds
            "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
            "generate_sequences", "compare_sequences", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
-           "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
+           "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE",
+           "attribution_motifs", "attribution_regions", "load_attributions"]
 
 
 def _load():
@@ -854,3 +855,4 @@ from .generate import (fit_generative_model, generate_sequences, compare_sequenc
                        markov_fit)
 from .background import gc_matched_background                               # noqa: E402
 from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_svg   # noqa: E402
+from .attribution import attribution_motifs, attribution_regions, load_attributions   # noqa: E402

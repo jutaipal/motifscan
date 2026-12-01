@@ -50,6 +50,9 @@ tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", backgrou
             seed_sort="excess")                  # genomic regions: CpG correction "local" by default
 #   dinucleotide_correction=False / "site" / "local", dinucleotide_table=4x4 counts, local_prior=200
 
+# motifs from model attributions (DeepLIFT/DeepSHAP, chromBPNet .h5): activators and repressors, no seqlets
+x, s = tm.load_attributions("shap.h5"); r = tm.attribution_motifs(x, s, sign="both", threads=8)
+
 # generative model v1: Markov background + measured motif sites; compare real vs generated
 M = tm.fit_generative_model("peaks.fa", a["motifs"], markov_order=2)
 G = tm.generate_sequences(M, 50000, seed=1)

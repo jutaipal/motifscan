@@ -431,6 +431,45 @@ GM12878 vs other cell types). "local" keeps NFY (0.85-0.86, "site": 0.28-0.63), 
 (NRF1, CTCF 0.42 in HepG2, ATF7, ETS) and finds HNF1A in HepG2; for a background of other cell types' peaks
 (GM12878) no correction was better.
 
+### Motifs from model attributions (`attribution_motifs`)
+
+```python
+x, s = tm.load_attributions("chrombpnet_shap.h5")       # 'raw/seq' one-hot, 'shap/seq' hypothetical, N x 4 x L
+r = tm.attribution_motifs(x, s, sign="both", min_k=5, max_k=8, top_n=100, threads=8)
+r["positive"]["motifs"], r["negative"]["motifs"]          # autoseed results (activators, repressors)
+tm.attribution_motifs(seqs, contrib, genome="hg38.fa", coords=[("chr1", 10234), ...])  # count on the genome
+```
+Attributions (DeepLIFT / DeepSHAP / in silico mutagenesis) of any sequence model. No seqlets, clustering or
+alignment (as TF-MoDISco): the contribution of each observed base (N x L; or N x L x 4 hypothetical scores, the
+observed base taken) is summed over `window` (5) bases; windows in the top `top_fraction` (5 %, or `threshold`)
+are the signal, padded by `flank` (10) bases so motif flanks are real sequence; the rest of the same sequences
+is the background (model-learned composition such as GC is matched, so `dinucleotide_correction` defaults to
+False in memory). autoseed then runs unchanged (all its options accepted): seeds, extension, PWMs from all sites
+within `mismatches` of each seed, enrichment z and fold tests (counts stay integers).
+- sign="negative": attribution sign inverted, mining repressor motifs; "both": both passes, and a negative motif
+  whose seed differs from a positive motif's seed by <= 1 base (either strand) or whose similarity exceeds
+  `similarity_cutoff` gets `similar_to_positive` (likely a mismatched activator site scored below the model's
+  reference, not a repressor). Negative attributions also depend on the attribution reference (e.g. shuffled
+  sequence); repressors are clearest when low-signal regions are included, not only peaks.
+- Defaults differing from autoseed: `count_threshold` scaled to the signal size (100 x sqrt(signal bp / 4 Mb),
+  20..100; autoseed's 100 is for 4 Mb and found only 4 motifs here), `min_fold` 2 (removes poly-G-like
+  composition seeds).
+- `model=` (optional; a function one-hot (n, 4, L) -> output (n,)): each motif's consensus is planted in
+  `n_test` (500) dinucleotide-shuffled input sequences: `model_effect` (mean output change, +- `model_effect_se`;
+  negative = repressor) and `model_pwm` (every motif and flank position mutated; reliable only for motifs with a
+  large effect, weak ones come out nearly flat). This is the in silico mutation approach of Sahu et al. 2022.
+- ISM (in silico mutagenesis) scores gave better motifs than DeepLIFT on both test models.
+- Comparison (2 CPUs; motifs matching the database at >= 0.3 / all): Sahu et al. STARR-seq 80 bp CNN (AUROC 0.78):
+  TF-MoDISco 3 / 3-4, attribution_motifs 8 / 10 (adds E-box, BANP, GMEB, AP-1, NRF1); K562 ATAC CNN (AUROC 0.94,
+  GC-matched background): TF-MoDISco 4 / 5-7, attribution_motifs 8 / 17-19 (adds ATF7, THAP11, NFY, CEBP-ATF4;
+  CTCF found by both but matches the database poorly). Weak extra motifs have small `model_effect` (< 1).
+  Motifs the model did not learn (STAT5, IRF, YY1 found by autoseed on the sequences) are not found.
+- Sequences are passed to the C code in memory (no files written).
+Tests (`tests/test_attribution.py`): in-memory input == file input; genome + coords == in memory; synthetic data
+(activator, repressor, planted decoy without attribution, mismatched activator with negative attribution): the
+positive pass finds only the activator, the negative pass the repressor, the mismatched activator is flagged and
+the decoy is not found.
+
 ## 11. Generative model (v1)
 
 ```python
@@ -560,6 +599,7 @@ python tests/test_similarity_vs_cli.py /tmp/motifsimilarity   # motif_similarity
 python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq signal.seq   # autoseed(legacy=True) == autoseed_v2.2.py files
 python tests/test_motifs.py bg.seq signal.seq                 # tiling, lookahead, bridge sampling, seeding
 python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == Python reference
+python tests/test_attribution.py bg.seq signal.seq             # attribution_motifs (synthetic attributions)
 ```
 Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).
 
