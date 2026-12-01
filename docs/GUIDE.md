@@ -335,7 +335,10 @@ regions or `exclude`. `match="dinucleotide"` matches the whole dinucleotide comp
 dinucleotide frequencies; nearest unused windows within the neighbouring GC/CpG bins). `candidate_regions`
 takes the windows from a region set (centred on each region, e.g. DHS of other cell types) instead of random
 genomic positions; the composition can then only be matched as far as the set contains such regions (see
-`summary`: GC, CpG, `dinucleotide_max_abs_diff`).
+`summary`: GC, CpG, `dinucleotide_max_abs_diff`). If a region's own and neighbouring bins have no unused
+window left, the search widens to bins at distance 2, 3, ... and takes the nearest windows (`summary["widened"]`).
+The genome pass and the matching run in C: whole human genome, 10,000-20,000 regions x 5 windows in 21-25 s and
+~1 GB of memory.
 
 Soft mask: `tm.set_soft_mask(True)` makes every function read lowercase bases (repeats in soft-masked genomes
 such as UCSC/Ensembl hg38) as N, so k-mers in repeats are not counted (also used by `gc_matched_background`). Any region option (`signal_regions`, `background_regions`, `exclude`, ...) also accepts
@@ -357,7 +360,10 @@ became S/V/B letters, the next seed was degenerate and the motif was lost. The d
 only if its excess (signal sites - lambda x background sites / size factor) is at least
 `length_cutoff`^(information gain / 2 bits) x the current one (the local-maximum rule: one base more specific
 needs 0.35 x the excess, one base less specific 1 / 0.35 x); otherwise refinement stops at the current seed; (iv) the final seed must have excess >= `motif_z` (4)
-standard deviations (sd^2 = signal sites + (lambda / size factor)^2 x background sites), else "not enriched".
+standard deviations (sd^2 = signal sites + (lambda / size factor)^2 x background sites), else "not enriched";
+(v) and at least `min_fold` (1.2) fold enrichment (signal sites / expected sites), else "low enrichment". (v)
+removes short degenerate seeds (e.g. CAGnCTG, 0.99 fold in HepG2 ATAC peaks) whose excess is significant only
+because of very large counts; low-information motifs that are enriched (e.g. AT-hook, CXXC) are kept.
 `refine="autoseed"` keeps the original consensus (used by `legacy=True`). On the 80 bp promoter example the
 default gives 15 motifs (autoseed: 8).
 
@@ -367,6 +373,63 @@ both strands counted once (section 9); the convergence history was shared by all
 consensus (now per seed, and seeds are refined in parallel); extension uses the conditional rule. Example
 (50,787 promoter fragments vs shuffled, similarity cutoff 0.25): programs 8 motifs in 306 s; `legacy=True` the
 same 8 (identical files and merged SVG); default 15 motifs (with the expectation refinement below), 2 threads.
+
+### Best database match (bestmotif)
+
+```python
+b = tm.best_motif(m["counts"])                 # default: gapped 8, 50 candidates by alignment, then all scores
+b["best"], b["score"], b["top"]                # best database motif, cosine similarity, top 5
+b["contamination"]                             # constant sequences (Widom 601, primers, contaminants=[...])
+open("alignment.svg", "w").write(b["svg"])    # query aligned to the best motif (bestmotif's alignment SVG)
+tm.best_motif(m["counts"], kmer=(6, 6), gapped=None, prefilter=None)   # bestmotif `query 6 6`, all motifs
+```
+bestmotif (J. Taipale) in C (src/bestmatch.c): similarity = cosine over all (gapped) k-mers of 10^(best
+log-ratio k-mer score, either strand); database = bestmotif's 1,232 HT-/CAP-SELEX motifs plus 28 profiles
+(`database="bestmotif"` for bestmotif's set only).
+- default `gapped=8` (4 + gap + 4): fewer composite (CAP-SELEX heterodimer) hits than 6-mers, e.g. ETS ->
+  ELF2/EHF, GATA -> GATA5, RUNX -> RUNX2, FOX -> FOXA1, NRF1 -> NRF1. Long, highly specific motifs (CTCF) score
+  low with 8-mers (similarity < 0.1): the cosine of 10^score is dominated by a few top k-mers, so stringency
+  differences dominate (bestmotif -a, `adjust=True`, fits a stringency alpha; slow with gapped 8).
+- `prefilter=50` (default), `prefilter_by="align"`: all motifs are ranked by bestmotif's Align_pwm score (sum
+  over aligned query columns of max information content x (1 - Manhattan distance), best offset and strand;
+  2 ms for the database) and only the 50 best are scored with gapped 8-mers (~1 s per query; all 1,260: ~15 s).
+  The best gapped-8 match of every TF motif tested was within the top 9 by alignment. `prefilter=None` = all.
+- gapped mode uses half-k-mer window sums (same definition, rounding differences ~1e-16, same best motif);
+  `exact=True` runs bestmotif's own loop and is identical to the program (tests/test_bestmotif_vs_cli.py: best
+  motif, score, alpha, contamination report, alignment SVG).
+- a query column without positive counts is set to 0.25 per base (`fix_zero_columns`; bestmotif: nan, no match).
+`autoseed` annotates every motif with it (`best_match=True`; a dict passes other options; `False` = off) and the
+merged SVG shows the best match under each motif's table (a warning if a constant sequence scores higher);
+similarity below `min_similarity` (0.1) is shown as NO MATCH (genome-wide test: correct matches such as RUNX2,
+NRF1 and HNF4A scored 0.10-0.19, wrong ones such as CTCF -> ZIC1 0.02-0.07).
+
+### Dinucleotide (CpG) correction for genomic data
+
+```python
+tm.autoseed(G, G, signal_regions="peaks.narrowPeak", summit=100, background_regions=bg["regions"])   # "local"
+tm.autoseed(..., dinucleotide_correction=False)            # off
+tm.autoseed(..., dinucleotide_correction="site")           # one model (the background) for all sites
+tm.autoseed(..., dinucleotide_table=counts_4x4)            # your own dinucleotide counts as the model
+```
+Each site counted into a motif is weighted by prod P(x) P(y) / P(xy) over its adjacent bases, so genomic
+dinucleotide bias (CpG depletion: CG 2-5x rarer than C x G predicts) does not shape the matrix, which is then on a
+mononucleotide background like SELEX data. Default: "local" when regions on a genome are used (signal_regions,
+background_regions, exclude, background_exclude, summit); off for sequence files (random SELEX / STARR-seq
+libraries need none).
+- "local" (default): P from the region (peak, or read; long sequences: 30 kb tiles) the site is in, blended with
+  the model: P = (n + `local_prior` x P_model) / (N + `local_prior`), local_prior = 200 dinucleotides. Sites in CpG
+  islands (CpG not depleted) are not over-corrected.
+- "site": one model for all sites (the background sequences, or `dinucleotide_table`).
+- "flanks": as "site", also weighting the 5 flanking bases each side (noisier: a site with three CpGs counts ~90x).
+- `dinucleotide_table`: 4 x 4 dinucleotide counts or frequencies (rows first base A C G T) instead of the
+  background sequences, e.g. from bulk genome or from CpG islands.
+Tests: weighted counts identical to a brute-force count (synthetic data); `dinucleotide_table` = the background's
+own counts gives the default result exactly; "local" with a very large prior equals "site". Genome-wide test (4
+ENCODE ATAC sets, top 10,000 peaks; mean best-match similarity to the database): off 0.50 / 0.34 / 0.36 / 0.48,
+"site" 0.53 / 0.35 / 0.38 / 0.30, "local" 0.47 / 0.48 / 0.41 / 0.35 (K562, HepG2, keratinocyte vs genome;
+GM12878 vs other cell types). "local" keeps NFY (0.85-0.86, "site": 0.28-0.63), improves CG-containing motifs
+(NRF1, CTCF 0.42 in HepG2, ATF7, ETS) and finds HNF1A in HepG2; for a background of other cell types' peaks
+(GM12878) no correction was better.
 
 ## 11. Generative model (v1)
 
@@ -473,6 +536,7 @@ Measured on one 2.3 GHz Xeon core, all 1,260 motifs, `frac=0.9`:
 | `build_motifs`, 2 x 50,000 reads x 80 bp, 1 seed, 1 mismatch | 0.1 s (localmax-motif: 0.7 s) |
 | `autoseed`, same data, defaults | 40 s on 2 threads (autoseed_v2.2.py: 306 s) |
 | `generate_sequences`, 50,000 x 80 bp, order 2 | 6.5 s |
+| `gc_matched_background`, hg38, 10,000 peaks x 5, dinucleotide | 21 s (previous Python version: 464 s) |
 
 Lower cutoffs are slower (more positions pass the early exit) and give many more hits. A single motif takes
 about 1.5 min per human genome on one thread, most of it reading and encoding the FASTA.
@@ -495,6 +559,7 @@ gcc -O3 -o /tmp/motifsimilarity motifsimilarity.c -lm
 python tests/test_similarity_vs_cli.py /tmp/motifsimilarity   # motif_similarity == motifsimilarity
 python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq signal.seq   # autoseed(legacy=True) == autoseed_v2.2.py files
 python tests/test_motifs.py bg.seq signal.seq                 # tiling, lookahead, bridge sampling, seeding
+python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == Python reference
 ```
 Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).
 

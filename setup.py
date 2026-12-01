@@ -11,7 +11,7 @@ if platform.machine().lower() in ("x86_64", "amd64"):
 setup(ext_modules=[Extension(
     "tss_motif._core",
     sources=["src/tss_lib.c"],
-    depends=["src/tss_motif_heatmap_v2.c", "src/seqio.c", "src/seeds.c", "src/extend.c", "src/motif.c"],
+    depends=["src/tss_motif_heatmap_v2.c", "src/seqio.c", "src/seeds.c", "src/extend.c", "src/motif.c", "src/bgmatch.c", "src/bestmatch.c"],
     extra_compile_args=cflags,
     extra_link_args=["-pthread"],
     libraries=["m", "z"],

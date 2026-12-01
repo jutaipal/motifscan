@@ -5,7 +5,7 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface.
+first generative sequence model. C core, NumPy interface. Version 1.0.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Install
@@ -42,11 +42,13 @@ tm.find_seeds("promoters.fa", None, 6, 8, markov_order=2)
 e = tm.extend_seeds("peaks.fa", "background.fa", tm.find_seeds("peaks.fa", "background.fa", top=100))
 m = tm.build_motifs("peaks.fa", "background.fa", ["CACGTG", "GGAAnTTCC"], mismatches=1)["motifs"]
 tm.motif_similarity(m[0]["counts"], m[1]["counts"])["gapped"]
+tm.best_motif(m[0]["counts"])["best"]                     # best database match (bestmotif)
 a = tm.autoseed("peaks.fa", "background.fa", 5, 8, top_n=100, max_extension=4, threads=8)
 a["motifs"][0]["counts"], a["motifs"][0]["tf"], a["merged_svg"]       # legacy=True: exactly as the programs
 bg = tm.gc_matched_background("hg38.fa.gz", "promoters.bed", per_region=10)  # GC/CpG-matched windows (dict)
 tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", background_regions=bg["regions"],
-            seed_sort="excess")
+            seed_sort="excess")                  # genomic regions: CpG correction "local" by default
+#   dinucleotide_correction=False / "site" / "local", dinucleotide_table=4x4 counts, local_prior=200
 
 # generative model v1: Markov background + measured motif sites; compare real vs generated
 M = tm.fit_generative_model("peaks.fa", a["motifs"], markov_order=2)
@@ -72,3 +74,5 @@ Cutoffs: global `frac` (min + frac*(max-min), default 0.8) or `score`; per-motif
     python tests/test_similarity_vs_cli.py MOTIFSIMILARITY         # motif_similarity == motifsimilarity
     python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq sig.seq   # autoseed(legacy=True) == autoseed_v2.2.py
     python tests/test_motifs.py bg.seq sig.seq                     # tiling, lookahead, generative sampler
+    python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == reference
+    python tests/test_bestmotif_vs_cli.py BESTMOTIF q1.pfm q2.pfm          # best_motif == bestmotif

@@ -72,10 +72,24 @@ class MotifSource:
         except Exception:
             pass
 
-    def build(self, seeds, mismatches=1, background_correction=True, lambda_=None, threads=None):
+    def dinucleotide_table(self):
+        """dinucleotide correction factors P(x) P(y) / P(xy) of the background (rows: first base A C G T)"""
+        out = np.zeros(16)
+        _lib.tss_motif_dinuc_table(self._h, out)
+        return out.reshape(4, 4)
+
+    def build(self, seeds, mismatches=1, background_correction=True, lambda_=None, threads=None,
+              dinucleotide_correction=False, dinucleotide_table=None, local_prior=200.0):
         """-> list of dicts (one per seed): seed, counts (corrected, 4 x (len(seed) + 10), rows A C G T,
         as localmax-motif prints them), signal_counts, background_counts (raw), matched_signal,
-        matched_background (sites), lambda, sizefactor."""
+        matched_background (sites), lambda, sizefactor.
+        dinucleotide_correction: "site" (or True = "flanks", the site with 5 flanking bases each side): each site
+        counts with weight prod P(x) P(y) / P(xy) over its adjacent bases (background dinucleotide model, both
+        strands), so genomic dinucleotide bias (CpG depletion) does not shape the matrix; "local": as "site", with
+        P from the region (or read) the site is in, blended with the model as P = (n + local_prior x P_model) /
+        (N + local_prior) dinucleotides (CpG islands are then not over-corrected); False = off (not with _legacy).
+        dinucleotide_table: 4 x 4 dinucleotide counts or frequencies (rows first base A C G T) for the model
+        instead of the background sequences."""
         if not self._h:
             raise ValueError("MotifSource is closed")
         seeds = [seeds] if isinstance(seeds, str) else list(seeds)
@@ -91,8 +105,16 @@ class MotifSource:
         matched = np.zeros(2 * n, np.dtype("l")); ls = np.zeros(2)
         blob = b"".join(s.encode() + b"\0" for s in seeds)
         lam_in = 0.0 if lambda_ is None else float(lambda_)
+        if dinucleotide_table is not None:
+            tb = np.ascontiguousarray(np.asarray(dinucleotide_table, float).reshape(16))
+            if tb.min() < 0 or tb.sum() <= 0:
+                raise ValueError("dinucleotide_table: 4 x 4 non-negative counts or frequencies")
+            _lib.tss_motif_set_dinuc(self._h, tb.ctypes.data, float(local_prior))
+        else:
+            _lib.tss_motif_set_dinuc(self._h, None, float(local_prior))
         rc = _lib.tss_motif_counts(self._h, blob, n, int(mismatches), lam_in, _threads(threads), out, width,
-                                   matched, ls)
+                                   matched, ls, {False: 0, None: 0, True: 1, "flanks": 1, "site": 2,
+                                                 "local": 3}[dinucleotide_correction])
         if rc != 0:
             raise RuntimeError("motif building failed: %s" % _ERR.get(rc, rc))
         lam, sf = float(ls[0]), float(ls[1])
@@ -110,18 +132,32 @@ class MotifSource:
         return res
 
 
+def _genomic(**reg):
+    """regions on a genome are used (default for dinucleotide_correction)"""
+    return any(reg.get(k) is not None for k in ("signal_regions", "background_regions", "exclude",
+                                                "background_exclude", "summit"))
+
+
 def build_motifs(signal, background, seeds, mismatches=1, background_correction=True, lambda_=None, kmer_length=8,
                  non_acgt="split", signal_regions=None, background_regions=None, exclude=None,
-                 background_exclude=None, pad=0, summit=None, threads=None):
+                 background_exclude=None, pad=0, summit=None, threads=None, dinucleotide_correction=None,
+                 dinucleotide_table=None, local_prior=200.0):
     """PWM count matrices for IUPAC seeds, as localmax-motif motif mode (`bg signal SEED mismatches`).
 
     Every site within `mismatches` substitutions of the seed (either strand, each strand once) adds its bases
     and 5 flanking bases on each side. counts = signal x size factor - lambda x background (negative -> 0),
     size factor = background / signal k-mer totals, lambda = ratio of the middle-quartile k-mer fractions
-    (or lambda_). Returns dict: motifs (list, see MotifSource.build), reads, summary."""
+    (or lambda_). dinucleotide_correction (default: on when regions on a genome are used, off for sequence
+    files such as SELEX or STARR-seq reads): see MotifSource.build.
+    Returns dict: motifs (list, see MotifSource.build), reads, summary."""
+    if dinucleotide_correction is None:
+        dinucleotide_correction = "local" if _genomic(signal_regions=signal_regions, background_regions=background_regions,
+                                                     exclude=exclude, background_exclude=background_exclude,
+                                                     summit=summit) else False
     with MotifSource(signal, background, kmer_length, non_acgt, signal_regions, background_regions, exclude,
                      background_exclude, pad, summit) as src:
-        m = src.build(seeds, mismatches, background_correction, lambda_, threads)
+        m = src.build(seeds, mismatches, background_correction, lambda_, threads, dinucleotide_correction,
+                      dinucleotide_table, local_prior)
         return {"motifs": m, "reads": src.reads, "summary": src.summary}
 
 
@@ -497,6 +533,18 @@ def merged_svg(motifs):
         out += svg_table(data=data, column_widths=column_widths, row_height=25, start_x=table_position,
                          start_y=header_offset, font_size=table_font_size, font_family=font_family,
                          font_color=table_color, h_padding=10, alignments=["left", "right", "right"]) + "\n"
+        bmm = m.get("best_match")
+        if bmm and bmm.get("best"):                    # ADDED: best database match (bestmotif)
+            from xml.sax.saxutils import escape
+            if bmm.get("no_match"):
+                label = "Best match: NO MATCH  (best %s, similarity %.3f)" % (bmm["best"], bmm["score"])
+            else:
+                label = "Best match: %s  (similarity %.3f)" % (bmm["best"], bmm["score"])
+            ab = (bmm.get("contamination") or {}).get("windows_above_best_match")
+            if ab:                                     # a constant sequence matches at least as well
+                label += "  WARNING: %s scores higher" % max(ab, key=lambda x: x[1])[0]
+            out += (f'    <text x="{table_position + 10}" y="{header_offset + 3 * 25}" font-size="16" '
+                    f'font-family="{font_family}" fill="{table_color}">{escape(label)}</text>\n')
         out += (
             f'    <text x="{left_margin}" y="{filename_offset}" '
             f'font-size="{filename_font_size}" font-family="{font_family}" '
@@ -527,6 +575,12 @@ def _site_z(r):
     """excess / sd, sd^2 = signal matches + (lambda / size factor)^2 x background matches"""
     v = r["matched_signal"] + (r["lambda"] / r["sizefactor"]) ** 2 * r["matched_background"]
     return _site_excess(r) / np.sqrt(v) if v > 0 else 0.0
+
+
+def _site_fold(r):
+    """enrichment: signal sites / expected (lambda x background sites / size factor)"""
+    e = r["lambda"] * r["matched_background"] / r["sizefactor"]
+    return r["matched_signal"] / e if e > 0 else float("inf")
 
 
 def _iupac_ic(s):
@@ -583,7 +637,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              conditional=True, z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
              signal_regions=None, background_regions=None, exclude=None, background_exclude=None, pad=0,
              summit=None, threads=None, legacy=False, verbose=False, seed_sort="signal",
-             refine="expectation", refine_g=16.27, motif_z=4.0):
+             refine="expectation", refine_g=16.27, motif_z=4.0, min_fold=1.2, best_match=True,
+             min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -600,7 +655,19 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        length_cutoff ^ (information gain in bits / 2) x the current seed's (the local maximum rule: a seed one
        base (2 bits) more specific needs 0.35 x the excess, one base less specific 1 / 0.35 x), otherwise
        refinement stops at the current seed. The final seed must have excess >= motif_z standard deviations
-       (sd^2 = signal sites + (lambda / size factor)^2 x background sites), else it is rejected ("not enriched").
+       (sd^2 = signal sites + (lambda / size factor)^2 x background sites), else it is rejected ("not enriched"),
+       and its enrichment (signal sites / expected sites) must be >= min_fold (default 1.2; None = off), else
+       "low enrichment" (removes short degenerate seeds whose tiny excess is significant only by sheer counts).
+    dinucleotide_correction: motif counts corrected for the background's dinucleotide composition (CpG
+       depletion etc.; MotifSource.build); default None = "local" when regions on a genome are used
+       (signal_regions, background_regions, exclude, background_exclude, summit), False for sequence files
+       (SELEX, STARR-seq); "flanks" also weights the 5 flanking bases each side (noisier); "local": the
+       model of each site's own region blended with the background model (local_prior = 200 dinucleotides);
+       dinucleotide_table: 4 x 4 counts for the model instead of the background (MotifSource.build).
+    best_match: each accepted motif is matched to the motif database (best_motif; True = gapped 8, or a
+       dict of best_motif options, False = off): motif["best_match"], motif["alignment_svg"]; the merged SVG
+       shows the best match under each motif's table (not with legacy=True); similarity below
+       min_similarity (default 0.1) is shown as "NO MATCH" (best_match["no_match"]; the best hit is kept).
        refine="autoseed": consensus from the printed matrix against 25 % per base, as autoseed_v2.2.py;
     4. the seed-width motif (5 flank columns removed each side) is kept unless its gapped 6-mer similarity
        to an accepted motif (or to one of `existing` count matrices) exceeds similarity_cutoff.
@@ -615,6 +682,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     if refine not in ("expectation", "autoseed"):
         raise ValueError('refine must be "expectation" or "autoseed"')
     expect = refine == "expectation" and not legacy
+    if dinucleotide_correction is None:                  # default: "local" for regions on a genome (ADDED)
+        dinucleotide_correction = "local" if _genomic(signal_regions=signal_regions, background_regions=background_regions,
+                                                     exclude=exclude, background_exclude=background_exclude,
+                                                     summit=summit) else False
+    dinuc = False if legacy else dinucleotide_correction
     log = print if verbose else (lambda *a, **k: None)
     nth = _threads(threads)
     reg = dict(signal_regions=signal_regions, background_regions=background_regions, exclude=exclude,
@@ -651,14 +723,16 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         def run(seed_list):
             todo = list(dict.fromkeys(x[:MAX_SEED] for x in seed_list if x and x[:MAX_SEED] not in cache))
             if todo:
-                for r in src.build(todo, mismatches, background_correction, None, nth):
+                for r in src.build(todo, mismatches, background_correction, None, nth, dinuc, dinucleotide_table,
+                                   local_prior):
                     pr = _printed(r["counts"])
                     if expect:            # end N's removed; > MAX_SEED letters would be truncated: not a seed
                         cons = _consensus(_expectation_matrix(r, refine_g)).strip("N")
                         cons = cons if len(cons) <= MAX_SEED else ""
                     else:
                         cons = _consensus([[float(v) for v in row[1:]] for row in pr])
-                    cache[r["seed"]] = (pr, cons, _seed_counts(r, src.reads), _site_excess(r), _site_z(r))
+                    cache[r["seed"]] = (pr, cons, _seed_counts(r, src.reads), _site_excess(r), _site_z(r),
+                                        _site_fold(r))
             return [cache[x[:MAX_SEED]][:3] for x in seed_list]
 
         def excess(seed):
@@ -719,6 +793,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                                  "z": float(cache[new[:MAX_SEED]][4])})
                 log("Seed %s: not enriched" % seed0)
                 continue
+            if expect and min_fold and cache[new[:MAX_SEED]][5] < min_fold:                       # ADDED
+                rejected.append({"original_seed": seed0, "reason": "low enrichment", "iterations": path,
+                                 "fold": float(cache[new[:MAX_SEED]][5])})
+                log("Seed %s: low enrichment" % seed0)
+                continue
             trimmed = [_trim(row, len(new)) for row in final]
             counts = np.array([[float(v) for v in row] for row in trimmed])
             wide = np.array([[float(v) for v in row] for row in final])
@@ -735,6 +814,14 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                  "wide_counts": wide, "tf": predict_tf(counts), "original_counts": seed_counts[seed0],
                  "refined_counts": seed_counts[new], "iterations": path}
             m["svg"] = svg_logo(counts) if svg else None
+            if best_match and not legacy:              # ADDED: best database match (bestmotif)
+                from .bestmatch import best_motif
+                opts = dict(gapped=8) if best_match is True else dict(best_match)
+                bm = best_motif(counts, threads=nth, name=name, **opts)
+                m["best_match"] = {k: bm.get(k) for k in ("best", "score", "top", "contamination", "alignment",
+                                                          "alpha", "kmer", "gapped")}
+                m["best_match"]["no_match"] = not bm["score"] >= min_similarity      # shown as NO MATCH
+                m["alignment_svg"] = bm.get("svg")
             motifs.append(m)
             log("Seed %s -> %s ACCEPTED" % (seed0, new))
         reads = dict(src.reads)
@@ -743,6 +830,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             m["original_counts"] = shared_counts.get(m["original_seed"], {})
             m["refined_counts"] = shared_counts.get(m["refined_seed"], {})
     summary = {"seeds": len(order), "extended_seeds": len(ext_seeds), "motifs": len(motifs),
+               "dinucleotide_correction": dinuc,
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"]}
     return {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,

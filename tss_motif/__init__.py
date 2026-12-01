@@ -14,7 +14,7 @@ from numpy.ctypeslib import ndpointer
 
 __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
            "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
-           "generate_sequences", "compare_sequences", "gc_matched_background", "set_soft_mask", "get_soft_mask", "read_sequences", "markov_fit", "markov_expected",
+           "generate_sequences", "compare_sequences", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE"]
 
@@ -89,7 +89,9 @@ _lib.tss_motif_data_free.argtypes = [_vp]
 _lib.tss_motif_counts.restype = ctypes.c_int
 _lib.tss_motif_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
                                   ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
-                                  ndpointer(np.float64, flags="C")]
+                                  ndpointer(np.float64, flags="C"), ctypes.c_int]
+_lib.tss_motif_dinuc_table.argtypes = [_vp, ndpointer(np.float64, flags="C")]
+_lib.tss_motif_set_dinuc.argtypes = [_vp, ctypes.c_void_p, ctypes.c_double]
 
 _c = np.zeros(4, np.int32)
 _lib.tss_constants(_c)
@@ -851,3 +853,4 @@ from .autoseed import MotifSource, build_motifs, autoseed, predict_tf, svg_logo,
 from .generate import (fit_generative_model, generate_sequences, compare_sequences, read_sequences,  # noqa: E402
                        markov_fit)
 from .background import gc_matched_background                               # noqa: E402
+from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_svg   # noqa: E402

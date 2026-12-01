@@ -1,6 +1,8 @@
 # Changes
 
-## v0.2 (2026-12-01)
+## v1.0.0 (2026-12-01)
+
+First complete release: motif scanning, k-mer counting, de novo motif mining and the generative model v1.
 
 ### New
 - `find_seeds`: local-maximum k-mers, ported from localmax-motif k-mer mode. Seeds are found against a background
@@ -20,7 +22,16 @@
   in-memory regions as a dict.
 - `gc_matched_background(match="dinucleotide", candidate_regions=...)`: whole dinucleotide composition matched,
   windows optionally taken from a region set (e.g. open chromatin of other cell types).
+- `autoseed(min_fold=1.2)`: final motifs need at least 1.2-fold enrichment (None = off).
+- `gc_matched_background` in C (src/bgmatch.c): whole genome in ~20 s and ~1 GB (Python version: 8-20 min);
+  identical to the pure Python reference (tests/bg_reference.py, tests/test_background.py); ties broken by
+  random order, search widens ring by ring when a region's bins are exhausted.
 - `set_soft_mask(True)`: lowercase (soft-masked repeat) bases are read as N by every function.
+- `best_motif` (bestmotif in C, src/bestmatch.c; default gapped 8 with alignment prefilter, ~1 s per motif):
+  best database match, contamination check, alignment SVG;
+  `autoseed` annotates each motif and the merged SVG with it (`best_match=True`).
+- Dinucleotide (CpG) correction of motif counts for genomic data (`dinucleotide_correction`: "local" (default
+  for regions on a genome), "site", "flanks", False; `dinucleotide_table` for your own model).
 - Generative model v1 (`fit_generative_model`, `generate_sequences`, `compare_sequences`): a Markov background
   plus measured motif sites, sampled with exact forward-backward bridge sampling, compared with real data.
 - `legacy=True` reproduces localmax-motif v0.21, seedextender v1.1 and autoseed_v2.2.py exactly. The tests check
@@ -45,6 +56,7 @@
 | autoseed_v2.2.py | convergence history shared by all seeds (a seed stops when it reaches any earlier seed's consensus) | open | per seed (legacy mode reproduces it) |
 | autoseed_v2.2.py | consensus judged against 25 % per base: in GC-rich genomic regions flanks become S/V/B and motifs degenerate | design | `refine="expectation"` |
 | motifsimilarity | all-zero column gives nan | open | column set to 0.25 (`fix_zero_columns`) |
+| bestmotif | `normalized_pwm_init` allocates `sizeof(T) * width + 5` bytes and writes `width + 5` elements: heap overflow (aborts on Linux) | open | fixed |
 | genint | `Nlength` used before it is set (line 622) | open | not ported |
 | genint | rejected motif instance printed as a random sequence | open | not ported |
 
