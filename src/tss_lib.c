@@ -9,6 +9,7 @@
 //
 #define _GNU_SOURCE
 #define TSS_LIB
+#include <limits.h>   /* ADDED: INT_MAX (extend.c); glibc includes it indirectly, macOS does not */
 #include "tss_motif_heatmap_v2.c"
 #include "seqio.c"
 

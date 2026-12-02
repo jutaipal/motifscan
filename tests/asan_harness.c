@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
                             : tss_motif_data_new(argv[4], argv[3], 8, 1, 1, mc, &err, NULL, -1, NULL, NULL, NULL, NULL, 0, NULL, -1, NULL, NULL, NULL, NULL, 0);
             if (!mh) { printf("motif data err=%d\n", err); continue; }
             for (int mm = 0; mm < 3; mm++) {
-                rc = tss_motif_counts(mh, seeds, 5, mm, 0.0, 3, mo2, wd, mt, lsf);
+                rc = tss_motif_counts(mh, seeds, 5, mm, 0.0, 3, mo2, wd, mt, lsf, 0);   /* dinuc off */
                 printf("motif mode=%d mm=%d rc=%d matched=%ld lambda=%.3f\n", mode, mm, rc, mt[1], lsf[0]);
             }
             tss_motif_data_free(mh);

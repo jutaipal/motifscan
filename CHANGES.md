@@ -5,6 +5,8 @@
 Bug fixes, one small addition to `attribution_motifs`, and automatic tests.
 
 ### Fixed
+- macOS build: `#include <limits.h>` added (INT_MAX in extend.c; glibc includes it indirectly, macOS does not).
+  `tests/asan_harness.c` updated to the current `tss_motif_counts` arguments.
 - PWM match threshold is >= (as documented), now with a 1e-9 rounding margin: a site scoring exactly the cutoff
   can sum one rounding step below it, so at frac=1.0 the consensus of 480 of the 1,260 motifs was not reported
   (`Findpwmmatch_from_bitstream`, one line). scan_tss / scan_genome / count tests unchanged (PASS); motif building
