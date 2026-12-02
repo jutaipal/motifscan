@@ -1,0 +1,24 @@
+# Quick tests on every push and pull request: builds the C library and runs tests/test_quick.py (synthetic data,
+# about a minute). The exactness tests against the original programs are run by hand (docs/GUIDE.md, section 14).
+name: tests
+on: [push, pull_request]
+jobs:
+  quick:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: zlib headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: install
+        run: python -m pip install . pytest
+      - name: quick tests
+        run: cd tests && python -m pytest -q test_quick.py
