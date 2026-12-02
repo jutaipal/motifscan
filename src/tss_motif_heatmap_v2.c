@@ -174,7 +174,8 @@ short int Findpwmmatch_from_bitstream(struct normalized_pwm *p, double cut_off,
         }
         //printf("\nScore %f at position: %lu", score, sequence_length - current_position - (*p).width);
         // Record match if score exceeds cutoff
-        if (score >= cut_off) {
+        if (score >= cut_off - LOOKAHEAD_EPS) {   /* CHANGED: >= with rounding margin (a site scoring exactly the cutoff,
+                                                     e.g. the consensus at frac=1, can sum 1 ulp below it) */
             number_of_matches++;
             (*match).score[number_of_matches] = score;
             (*match).position[number_of_matches] = sequence_length - current_position - (*p).width;

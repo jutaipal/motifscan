@@ -145,6 +145,9 @@ if a["motifs"]:
     print("\n".join("      " + " ".join("%5.0f" % v for v in row) for row in a["motifs"][0]["counts"]))
     s = tm.motif_similarity(a["motifs"][0]["counts"], a["motifs"][0]["counts"][::-1, ::-1])["gapped"]
     print("   similarity of motif 1 to its reverse complement: %.3f" % s)
+    bm = a["motifs"][0]["best_match"]                 # bestmotif-type annotation (gapped 8-mers), also in the SVG
+    print("   best database match of motif 1: %s (similarity %.2f)" % (
+          "NO MATCH" if bm["no_match"] else bm["best"], bm["score"]))
     # a["merged_svg"] is the logo figure as text; write it yourself if you want a file
 
 # ---------------------------------------------------------------------------- 6. generative model v1
@@ -158,4 +161,41 @@ if a["motifs"]:
         print("   %-28s sites per sequence: real %.3f, generated %.3f" % (
               name, st["real"]["per_sequence"], st["generated"]["per_sequence"]))
     print("   first generated sequence:", G["sequences"][0][:60], "... sites:", G["sites"][0])
+
+# ---------------------------------------------------------------------------- 7. GC/CpG-matched background
+print("\n7. gc_matched_background: genome windows matched to the peaks in GC and CpG")
+bg = tm.gc_matched_background(p("genome.fa"), p("peaks.narrowPeak"), per_region=2, seed=1)
+print("   %d background windows for %d peaks" % (sum(len(v[0]) for v in bg["regions"].values()), 500))
+
+# ---------------------------------------------------------------------------- 8. motifs from model attributions
+print("\n8. attribution_motifs: motifs from model attributions (here synthetic, with a toy model)")
+rng = np.random.default_rng(3)
+N, L = 2000, 100
+seq = rng.choice(np.frombuffer(b"ACGT", np.uint8), size=(N, L))
+contrib = rng.normal(0, 0.05, size=(N, L))        # per-base attribution of the observed base (DeepLIFT, ISM, ...)
+for core, frac, value in ((b"ACCGGAAGT", 0.4, 1.0), (b"TTGCGCAA", 0.3, -1.0)):   # activator, repressor
+    for i in np.flatnonzero(rng.random(N) < frac):
+        q = rng.integers(10, L - 20)
+        seq[i, q:q + len(core)] = np.frombuffer(core, np.uint8)
+        contrib[i, q:q + len(core)] += value
+seqs = [r.tobytes().decode() for r in seq]
+
+
+def toy_model(x):
+    """one-hot (n, 4, L) -> output: +1 per ACCGGAAGT, -1 per TTGCGCAA (a stand-in for a trained network,
+    e.g. lambda x: net(torch.tensor(x)).detach().numpy())"""
+    s = ["".join("ACGT"[j] for j in r.argmax(0)) for r in x]
+    return np.array([v.count("ACCGGAAGT") + v.count("ACTTCCGGT") - v.count("TTGCGCAA") for v in s], float)
+
+
+t0 = time.time()
+r = tm.attribution_motifs(seqs, contrib, sign="both", min_k=6, max_k=8, top_n=20, model=toy_model)
+for side in ("positive", "negative"):
+    for m in r[side]["motifs"]:
+        print("   %-8s %-14s model effect %+.2f%s, reads vs model motif similarity %.2f%s  best match %s" % (
+              side, m["refined_seed"], m["model_effect"], "  (opposite sign: not an activator)" if m["sign_conflict"] else "",
+              m["model_similarity"], " (DIFFERENT)" if m["model_differs"] else "",
+              "NO MATCH" if m["best_match"]["no_match"] else m["best_match"]["best"][:30]))
+print("   %.1f s; with real data: x, s = tm.load_attributions('shap.h5'); tm.attribution_motifs(x, s, ...)"
+      % (time.time() - t0))
 print("\nAll examples ran.")

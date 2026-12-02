@@ -1,5 +1,30 @@
 # Changes
 
+## v1.0.1 (2026-12-02)
+
+Bug fixes, one small addition to `attribution_motifs`, and automatic tests.
+
+### Fixed
+- PWM match threshold is >= (as documented), now with a 1e-9 rounding margin: a site scoring exactly the cutoff
+  can sum one rounding step below it, so at frac=1.0 the consensus of 480 of the 1,260 motifs was not reported
+  (`Findpwmmatch_from_bitstream`, one line). scan_tss / scan_genome / count tests unchanged (PASS); motif building
+  (cutoff already has a 0.0001 margin) identical to localmax-motif and autoseed.
+- `attribution_motifs` with `model=`: the dinucleotide shuffle looped forever on sequences ending in a non-ACGT
+  base (now a plain shuffle for sequences with non-ACGT bases); lower-case (soft-masked) sequences given as text
+  were read as non-ACGT (now upper-cased); the negative pass's model matrix is built from minus the output (a
+  repressor's preferred base lowers it); concurrent calls no longer share one in-memory buffer name;
+  `similar_to_positive` is always present (None) on negative-pass motifs.
+- `attribution_motifs`: `min_fold_per_bp` (default 1.2) rejects motifs not enriched per bp in the
+  high-attribution windows (a planted decoy without attribution passed autoseed's fold test when one motif
+  dominated the windows); results on the two test models unchanged.
+
+### New
+- `attribution_motifs` with `model=`: the reads' motif is compared with the model's (rescaled to equal
+  information content): `model_similarity`, `model_differs`, `model_differs_columns`, `model_flank_columns`,
+  `model_pwm_scaled`.
+- `tests/test_quick.py` (pytest, synthetic data, ~10 s) and a GitHub Actions workflow running it on Linux and
+  macOS at every push.
+
 ## v1.0.0 (2026-12-01)
 
 First complete release: motif scanning, k-mer counting, de novo motif mining and the generative model v1.
@@ -9,7 +34,8 @@ First complete release: motif scanning, k-mer counting, de novo motif mining and
   `load_attributions`) without seqlet clustering: high-attribution windows are the signal, the rest of the same
   sequences the background, autoseed runs unchanged; sign="negative" / "both" for repressor motifs;
   `count_threshold` scaled to the signal size, `min_fold` 2; optional `model=` gives each motif's in silico
-  effect (consensus planted in shuffled sequences, as Sahu et al. 2022) and a model-derived matrix. C input can
+  effect (consensus planted in shuffled sequences, as Sahu et al. 2022), a model-derived matrix and
+  `sign_conflict`. Examples: `examples/run_examples.py` sections 7 (GC-matched background) and 8 (attributions). C input can
   now be in memory ("mem:" paths, `tss_mem_register`).
 - `find_seeds`: local-maximum k-mers, ported from localmax-motif k-mer mode. Seeds are found against a background
   file or a low-order Markov model, which can come from any genome or region set.

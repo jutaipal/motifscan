@@ -5,7 +5,7 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.0.0; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.0.1; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Install
@@ -52,6 +52,7 @@ tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", backgrou
 
 # motifs from model attributions (DeepLIFT/DeepSHAP, chromBPNet .h5): activators and repressors, no seqlets
 x, s = tm.load_attributions("shap.h5"); r = tm.attribution_motifs(x, s, sign="both", threads=8)
+#   ISM scores worked better than DeepLIFT; model=f (one-hot -> output) adds each motif's in silico effect
 
 # generative model v1: Markov background + measured motif sites; compare real vs generated
 M = tm.fit_generative_model("peaks.fa", a["motifs"], markov_order=2)
@@ -66,6 +67,7 @@ Cutoffs: global `frac` (min + frac*(max-min), default 0.8) or `score`; per-motif
 `frac_cutoffs` / `score_cutoffs`. Low cutoffs over many motifs can give billions of hits (memory).
 
 ## Tests
+    cd tests && python -m pytest -q test_quick.py              # quick checks, synthetic data, ~10 s (also on GitHub)
     python tests/test_vs_cli.py ./tss_motif_heatmap /tmp/tw   # scan_tss == CLI (matrices, hits, summary)
     python tests/test_genome.py /tmp/gw                        # scan_genome == brute force, all tile sizes
     python tests/test_kmers.py /tmp/kw                         # count_kmers == brute force (gaps, strands, tiles)
@@ -78,4 +80,6 @@ Cutoffs: global `frac` (min + frac*(max-min), default 0.8) or `score`; per-motif
     python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq sig.seq   # autoseed(legacy=True) == autoseed_v2.2.py
     python tests/test_motifs.py bg.seq sig.seq                     # tiling, lookahead, generative sampler
     python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == reference
+    python tests/test_bestmotif_vs_cli.py BESTMOTIF query.pfm db_dir   # best_motif == bestmotif program
+    python tests/test_attribution.py bg.seq sig.seq                # attribution_motifs (synthetic attributions)
     python tests/test_bestmotif_vs_cli.py BESTMOTIF q1.pfm q2.pfm          # best_motif == bestmotif

@@ -80,4 +80,40 @@ print("mismatched activator flagged, repressor not:", ok_flag)
 bad += not ok_flag
 print("negative pass: repressor, no decoy:", ok_neg)
 bad += (not ok_pos) + (not ok_neg)
+
+# (3) model learned a related but different motif: reads carry ACCGGATGT (attribution +), the model prefers
+# ACCGGAAGT (A at column 6) -> model_differs, column 6 flagged; a model matching the reads -> not flagged
+rng = np.random.default_rng(5)
+N, L = 2000, 100
+seq3 = rng.choice(np.frombuffer(b"ACGT", np.uint8), size=(N, L))
+c3 = rng.normal(0, 0.05, size=(N, L))
+for i in np.flatnonzero(rng.random(N) < 0.4):
+    q = rng.integers(10, L - 20)
+    seq3[i, q:q + 9] = np.frombuffer(b"ACCGGATGT", np.uint8)
+    c3[i, q:q + 9] += 1.0
+s3 = [r.tobytes().decode() for r in seq3]
+
+
+def pwm_model(core):
+    w = np.full((4, len(core)), -1.0)
+    for j, b in enumerate(core):
+        w["ACGT".index(b), j] = 1.0
+    wr = w[::-1, ::-1]
+
+    def f(x):                                        # log-sum-exp of PWM scores over positions, both strands
+        out = []
+        for k in (w, wr):
+            s = sum(np.einsum("nbl,b->nl", x[:, :, j:x.shape[2] - len(core) + 1 + j], k[:, j]) for j in range(len(core)))
+            out.append(s)
+        return np.log(np.exp(2 * np.concatenate(out, axis=1)).sum(axis=1))
+    return f
+
+
+for core, want in (("ACCGGAAGT", True), ("ACCGGATGT", False)):
+    r3 = tm.attribution_motifs(s3, c3, min_k=6, max_k=8, top_n=20, model=pwm_model(core), best_match=False)
+    m = max(r3["positive"]["motifs"], key=lambda m: m["refined_counts"]["signal"])
+    print("model prefers %s: reads %s, model_differs %s, columns %s, similarity %.2f" % (
+          core, m["refined_seed"], m["model_differs"], m["model_differs_columns"], m["model_similarity"]))
+    ok = m["model_differs"] == want and (not want or len(m["model_differs_columns"]) == 1)
+    bad += not ok
 print("ALL OK" if bad == 0 else "%d FAILED" % bad)

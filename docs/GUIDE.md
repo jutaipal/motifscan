@@ -50,7 +50,7 @@ cd motifscan
 python examples/run_examples.py
 ```
 This creates a small synthetic data set in `example_data/` (a 400 kb genome, 5,000 reads, 500 narrowPeak
-peaks, 200 repeat regions, 5,000 background reads) and runs every function on it in about 10 seconds. Read the script alongside this
+peaks, 200 repeat regions, 5,000 background reads) and runs every function on it in about 20 seconds. Read the script alongside this
 guide; every call below appears there.
 
 ---
@@ -438,7 +438,10 @@ x, s = tm.load_attributions("chrombpnet_shap.h5")       # 'raw/seq' one-hot, 'sh
 r = tm.attribution_motifs(x, s, sign="both", min_k=5, max_k=8, top_n=100, threads=8)
 r["positive"]["motifs"], r["negative"]["motifs"]          # autoseed results (activators, repressors)
 tm.attribution_motifs(seqs, contrib, genome="hg38.fa", coords=[("chr1", 10234), ...])  # count on the genome
+f = lambda x: net(torch.tensor(x)).detach().numpy()     # any model: one-hot (n, 4, L) -> output (n,)
+r = tm.attribution_motifs(x, s, sign="both", model=f)   # + model_effect, model_pwm, sign_conflict per motif
 ```
+Runnable example with a toy model: `examples/run_examples.py`, section 8.
 Attributions (DeepLIFT / DeepSHAP / in silico mutagenesis) of any sequence model. No seqlets, clustering or
 alignment (as TF-MoDISco): the contribution of each observed base (N x L; or N x L x 4 hypothetical scores, the
 observed base taken) is summed over `window` (5) bases; windows in the top `top_fraction` (5 %, or `threshold`)
@@ -457,7 +460,16 @@ within `mismatches` of each seed, enrichment z and fold tests (counts stay integ
 - `model=` (optional; a function one-hot (n, 4, L) -> output (n,)): each motif's consensus is planted in
   `n_test` (500) dinucleotide-shuffled input sequences: `model_effect` (mean output change, +- `model_effect_se`;
   negative = repressor) and `model_pwm` (every motif and flank position mutated; reliable only for motifs with a
-  large effect, weak ones come out nearly flat). This is the in silico mutation approach of Sahu et al. 2022.
+  large effect, weak ones come out nearly flat), `sign_conflict` (effect opposite to the pass, e.g. a repressor
+  that also occurs in high-attribution windows). This is the in silico mutation approach of Sahu et al. 2022.
+- Reads' motif vs model's motif (with `model=`): the model matrix is rescaled to the reads' information content
+  (same columns, motif + 5 flanks) and compared: `model_similarity`, `model_differs_columns` (different preferred
+  base, each >= 2-fold), `model_flank_columns`, `model_differs`. In K562, AP-1, SP, ETS, GATA, NFY agreed
+  (0.76-0.96); CTCF differed (0.15): reads TGCCCTCTGGTGG, model CGCCCCCTAGTGG (the canonical CTCF core), i.e. the
+  model learned the canonical site while the high-attribution reads carry a variant (or weaker sites). Flags on
+  motifs with small `model_effect` (< 1) only mean the model learned nothing there.
+- Tested and not adopted: matrices from reads resampled in proportion to attribution (multinomial unchanged) were
+  not better (mean best match 0.44 -> 0.34-0.41 and 0.38 -> 0.38-0.40 on the two models below).
 - ISM (in silico mutagenesis) scores gave better motifs than DeepLIFT on both test models.
 - Comparison (2 CPUs; motifs matching the database at >= 0.3 / all): Sahu et al. STARR-seq 80 bp CNN (AUROC 0.78):
   TF-MoDISco 3 / 3-4, attribution_motifs 8 / 10 (adds E-box, BANP, GMEB, AP-1, NRF1); K562 ATAC CNN (AUROC 0.94,
@@ -583,6 +595,8 @@ about 1.5 min per human genome on one thread, most of it reading and encoding th
 ## 14. Tests
 
 ```bash
+(cd tests && python -m pytest -q test_quick.py)   # quick checks on synthetic data (~10 s); run on GitHub
+                                                  # at every push (.github/workflows/tests.yml: Linux + macOS)
 gcc -O3 -march=native -pthread -o /tmp/tss_cli src/tss_motif_heatmap_v2.c -lm
 python tests/test_vs_cli.py /tmp/tss_cli /tmp/t1   # scan_tss == command-line program (all outputs)
 python tests/test_genome.py /tmp/t2                # scan_genome == brute force, all tile sizes / threads
@@ -599,6 +613,7 @@ python tests/test_similarity_vs_cli.py /tmp/motifsimilarity   # motif_similarity
 python tests/test_autoseed_vs_cli.py RUN_DIR bg.seq signal.seq   # autoseed(legacy=True) == autoseed_v2.2.py files
 python tests/test_motifs.py bg.seq signal.seq                 # tiling, lookahead, bridge sampling, seeding
 python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == Python reference
+python tests/test_bestmotif_vs_cli.py /tmp/bestmotif query.pfm db_dir   # best_motif == bestmotif program
 python tests/test_attribution.py bg.seq signal.seq             # attribution_motifs (synthetic attributions)
 ```
 Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).

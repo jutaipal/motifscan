@@ -5,11 +5,13 @@ multinomial PWMs from all sites within `mismatches` of the seed) runs on them. C
 autoseed's enrichment statistics hold. sign="negative" mines motifs with negative attribution (repressors).
 """
 import ctypes
+import itertools
+import os
 
 import numpy as np
 
 from . import _lib
-from .autoseed import autoseed
+from .autoseed import autoseed, merged_svg
 from .similarity import motif_similarity, similarity_as_autoseed
 
 __all__ = ["attribution_motifs", "attribution_regions", "load_attributions"]
@@ -46,7 +48,7 @@ def _project(sequences, scores):
         oh = sequences.transpose(0, 2, 1) if sequences.shape[1] == 4 and sequences.shape[2] != 4 else sequences
         seqs = _onehot_to_str(oh)
     else:
-        seqs = [s.decode() if isinstance(s, bytes) else str(s) for s in sequences]
+        seqs = [(s.decode() if isinstance(s, bytes) else str(s)).upper() for s in sequences]
     n = len(seqs)
     length = max(len(s) for s in seqs)
     sc = np.asarray(scores, np.float64)
@@ -117,7 +119,7 @@ def attribution_regions(contrib, sign=1, top_fraction=0.05, window=5, flank=10, 
     return out, threshold
 
 
-def _run(seqs, intervals, coords, genome, kw):
+def _run(seqs, intervals, coords, genome, kw, mem_path):
     if genome is not None:
         names = [str(c[0]) for c in coords]
         off = [int(c[1]) for c in coords]
@@ -138,15 +140,17 @@ def _run(seqs, intervals, coords, genome, kw):
             r[0].append(off[i]); r[1].append(off[i] + len(s))
         bg_reg = {k: (np.array(a, np.int64), np.array(b, np.int64)) for k, (a, b) in bg_reg.items()}
         return autoseed(genome, genome, signal_regions=reg, background_regions=bg_reg, background_exclude=reg, **kw)
-    return autoseed(_MEM_PATH, _MEM_PATH, signal_regions=reg, background_exclude=reg, **kw)
+    return autoseed(mem_path, mem_path, signal_regions=reg, background_exclude=reg, **kw)
 
 
-_MEM_NAME = b"tss_attribution"
+_MEM_NAME = b"tss_attribution"                     # tests register their own buffer under this name
 _MEM_PATH = "mem:tss_attribution"
+_mem_counter = itertools.count()
 
 
 def attribution_motifs(sequences, scores, sign="positive", top_fraction=0.05, window=5, flank=10, threshold=None,
-                       genome=None, coords=None, model=None, n_test=500, rng_seed=0, **autoseed_options):
+                       genome=None, coords=None, model=None, n_test=500, rng_seed=0, min_fold_per_bp=1.2,
+                       **autoseed_options):
     """De novo motifs from attributions.
 
     sequences: list of strings, or one-hot N x L x 4 (or N x 4 x L); scores: N x L contribution of the observed
@@ -160,13 +164,26 @@ def attribution_motifs(sequences, scores, sign="positive", top_fraction=0.05, wi
     genome + coords (one (chrom, start) per sequence): count on the genome file instead of in memory
     (sequences must match the genome there).
     Defaults differing from autoseed: count_threshold scaled to the signal size, 100 x sqrt(signal bp / 4 Mb)
-    within 20..100 (autoseed's 100 is for 4 Mb); min_fold 2.
+    within 20..100 (autoseed's 100 is for 4 Mb); min_fold 2. min_fold_per_bp: a motif's sites per bp in the
+    signal over sites per bp in the background must reach this (default 1.2; motif["fold_per_bp"]). autoseed's
+    fold uses lambda, the background share of the signal, which is low when one motif dominates the windows;
+    then motifs not enriched (or depleted) per bp could pass. Rejected ones are in result["rejected"].
     model: optional function, one-hot array (n, 4, L) -> model output (n,), e.g.
     lambda x: net(torch.tensor(x)).detach().numpy(). Each motif's consensus (most frequent base per column) is
     planted in the middle of n_test dinucleotide-shuffled input sequences and every motif and flank position
     (5 each side) mutated to each base: motif["model_effect"] = mean output change from planting (negative for
     a repressor), motif["model_effect_se"], motif["model_pwm"] (4 x (w + 10), softmax of the mean output over
-    the four bases at each position, flanks included).
+    the four bases at each position, flanks included; of minus the output in the negative pass),
+    motif["sign_conflict"] = True if the effect has the opposite sign to the pass (e.g. a repressor that also
+    occurs in high-attribution windows).
+    The model matrix is compared with the reads' matrix (wide_counts: same columns, motif + 5 flanks each side):
+    it is rescaled (model_pwm ** beta, one beta for all columns) to the reads' mean information content over the
+    motif columns -> motif["model_pwm_scaled"], motif["model_similarity"] (motifsimilarity, motif columns),
+    motif["model_differs_columns"] (motif columns where reads and model prefer different bases, each preferring
+    its base >= 2-fold over the other's), motif["model_flank_columns"] (flank columns informative in the model,
+    >= 0.3 bits, but not in the reads, < 0.15 bits; 0-based in wide_counts) and motif["model_differs"] (any
+    differing column, or model_similarity below similarity_cutoff). Meaningful only for motifs with a clear
+    model_effect: the model learned a related but different motif, or the reads' sites are suboptimal.
     Returns {"positive": result, "negative": result} (autoseed results, None if no signal interval), each with
     "intervals" and "threshold"; with sign="both", a negative motif whose similarity to a positive motif exceeds
     similarity_cutoff, or whose seed differs from a positive motif's seed by <= 1 base (either strand; >= 7 specific
@@ -183,9 +200,10 @@ def attribution_motifs(sequences, scores, sign="positive", top_fraction=0.05, wi
     kw.setdefault("min_fold", 2.0)                        # ADDED: removes composition-level seeds (poly-G etc.)
     auto_ct = "count_threshold" not in kw
     buf = None
+    mem_name = ("att%d_%d" % (os.getpid(), next(_mem_counter))).encode()
     if genome is None:
         buf = "".join(">s%d\n%s\n" % (i, s) for i, s in enumerate(seqs)).encode()
-        if _lib.tss_mem_register(_MEM_NAME, buf, len(buf)):
+        if _lib.tss_mem_register(mem_name, buf, len(buf)):
             raise RuntimeError("could not register in-memory sequences")
     out = {}
     try:
@@ -196,17 +214,37 @@ def attribution_motifs(sequences, scores, sign="positive", top_fraction=0.05, wi
             if auto_ct:                                   # ADDED: scaled to the signal size (100 at 4 Mb)
                 bp = sum(b - a for _, a, b in iv)
                 kw["count_threshold"] = int(min(100, max(20, round(100 * (bp / 4e6) ** 0.5))))
-            r = _run(seqs, iv, coords, genome, kw)
+            r = _run(seqs, iv, coords, genome, kw, "mem:" + mem_name.decode())
             if r is not None:
                 r["intervals"], r["threshold"] = iv, t
+                sbp = sum(b - a for _, a, b in iv)        # ADDED: per-bp enrichment (see min_fold_per_bp)
+                ratio = (sum(len(s) for s in seqs) - sbp) / max(sbp, 1)
+                keep = []
+                for m in r["motifs"]:
+                    rc = m["refined_counts"]
+                    m["fold_per_bp"] = float(rc["signal"] * ratio / rc["background"]) if rc["background"] else float("inf")
+                    if min_fold_per_bp is None or m["fold_per_bp"] >= min_fold_per_bp:
+                        keep.append(m)
+                    else:
+                        r["rejected"].append({"original_seed": m["original_seed"], "reason": "low enrichment per bp",
+                                              "fold_per_bp": m["fold_per_bp"]})
+                if len(keep) != len(r["motifs"]) and r.get("merged_svg") is not None:
+                    r["merged_svg"] = merged_svg(keep) if keep else None
+                r["motifs"] = keep
                 r["count_threshold"] = kw["count_threshold"]
                 if model is not None:
                     for m in r["motifs"]:
-                        m.update(_model_effect(model, m["counts"], seqs, n_test, rng_seed))
+                        m.update(_model_effect(model, m["counts"], seqs, n_test, rng_seed, sg))
+                        e = m["model_effect"]          # ADDED: effect opposite to the pass (e.g. a repressor
+                        m["sign_conflict"] = None if e is None else bool(e * sg < 0)   # in the positive pass)
+                        if m["model_pwm"] is not None:  # ADDED: motif in the reads vs motif learned by the model
+                            m.update(_compare_model(m, kw.get("similarity_cutoff", 0.20)))
             out[name] = r
     finally:
         if buf is not None:
-            _lib.tss_mem_unregister(_MEM_NAME)
+            _lib.tss_mem_unregister(mem_name)
+    for m in (out.get("negative") or {}).get("motifs", []):
+        m["similar_to_positive"] = None
     if sign == "both" and out.get("positive") and out.get("negative"):
         cut = kw.get("similarity_cutoff", 0.20)
         for m in out["negative"]["motifs"]:
@@ -245,7 +283,12 @@ def _seed_mismatches(a, b):
 
 
 def _dinuc_shuffle(s, rng):
-    """random sequence with the same dinucleotide counts as s (Eulerian path; Altschul & Erickson 1985)"""
+    """random sequence with the same dinucleotide counts as s (Eulerian path; Altschul & Erickson 1985);
+    sequences with non-ACGT bases: plain shuffle"""
+    if len(s) < 3 or set(s) - set("ACGT"):
+        out = list(s)
+        rng.shuffle(out)
+        return "".join(out)
     while True:
         ed = {c: [] for c in "ACGT"}
         for a, b in zip(s, s[1:]):
@@ -270,16 +313,12 @@ def _dinuc_shuffle(s, rng):
         if ok:
             break
     out, it = [s[0]], {c: iter(v) for c, v in ed.items()}
-    try:
-        for _ in range(len(s) - 1):
-            out.append(next(it[out[-1]]))
-    except (StopIteration, KeyError):              # non-ACGT bases break the path: plain shuffle instead
-        out = list(s)
-        rng.shuffle(out)
+    for _ in range(len(s) - 1):
+        out.append(next(it[out[-1]]))
     return "".join(out)
 
 
-def _model_effect(model, counts, seqs, n_test, seed, fl=5):
+def _model_effect(model, counts, seqs, n_test, seed, sign=1, fl=5):
     rng = np.random.default_rng(seed)
     length = min(len(s) for s in seqs)
     cons = np.asarray(counts).argmax(axis=0)
@@ -304,7 +343,50 @@ def _model_effect(model, counts, seqs, n_test, seed, fl=5):
             y[:, :, st + j] = 0.0
             y[:, b, st + j] = 1.0
             d[b, j] = np.mean(np.asarray(model(y), np.float64).ravel())
+    d = d * sign                                    # ADDED: negative pass: lower output = preferred base
     pwm = np.exp(d - d.max(axis=0))
     pwm /= pwm.sum(axis=0)
     return {"model_effect": float(eff.mean()), "model_effect_se": float(eff.std(ddof=1) / np.sqrt(len(eff))),
             "model_pwm": pwm}
+
+
+def _ic(f):
+    f = np.clip(f, 1e-12, 1.0)
+    return 2.0 + (f * np.log2(f)).sum(axis=0)
+
+
+def _compare_model(m, similarity_cutoff, fl=5):
+    """ADDED: reads' matrix (wide_counts) vs model matrix (model_pwm), same columns; see attribution_motifs"""
+    w = m["counts"].shape[1]
+    if np.shape(m["wide_counts"]) != (4, w + 2 * fl) or np.shape(m["model_pwm"]) != (4, w + 2 * fl):
+        return {"model_pwm_scaled": None, "model_beta": None, "model_similarity": None,
+                "model_differs_columns": None, "model_flank_columns": None, "model_differs": None}
+    dw = np.asarray(m["wide_counts"], np.float64) + 0.5
+    dw /= dw.sum(axis=0)
+    dc = dw[:, fl:fl + w]
+    lp = np.log(np.clip(np.asarray(m["model_pwm"], np.float64), 1e-300, None))
+    lp -= lp.max(axis=0)
+
+    def power(b, cols):
+        q = np.exp(b * lp[:, cols])
+        return q / q.sum(axis=0)
+    target = _ic(dc).mean()
+    lo, hi = np.log(1e-3), np.log(1e3)                 # IC of pm ** b rises with b: bisection on log b
+    for _ in range(60):
+        b = np.exp((lo + hi) / 2)
+        if _ic(power(b, slice(fl, fl + w))).mean() < target:
+            lo = np.log(b)
+        else:
+            hi = np.log(b)
+    Q = power(b, slice(None))
+    qc = Q[:, fl:fl + w]
+    sim = float(similarity_as_autoseed(motif_similarity(dc * 1000, qc * 1000)["gapped"]))
+    cols = []
+    for j in range(w):
+        a, c = int(dc[:, j].argmax()), int(qc[:, j].argmax())
+        if a != c and dc[a, j] >= 2 * dc[c, j] and qc[c, j] >= 2 * qc[a, j]:
+            cols.append(j)
+    icd, icq = _ic(dw), _ic(Q)
+    flank = [j for j in list(range(fl)) + list(range(fl + w, 2 * fl + w)) if icq[j] >= 0.3 and icd[j] < 0.15]
+    return {"model_pwm_scaled": Q, "model_beta": float(b), "model_similarity": sim, "model_differs_columns": cols,
+            "model_flank_columns": flank, "model_differs": bool(cols) or sim < similarity_cutoff}
