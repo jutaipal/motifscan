@@ -638,6 +638,10 @@ K = tm.keep_features("sig.seq", mods, background="80bak.pfm")      # genint: pos
 K = tm.keep_features("sig.seq", mods, background="bg.adm")         # position-specific dinucleotide model (ADM)
 K = tm.keep_features("sig.seq", mods, background=dinuc_4x4)        # one dinucleotide model for all positions
 K = tm.keep_features("sig.seq", mods, randomize="dinucleotide_shuffle")   # or "shuffle" (per read)
+K = tm.keep_features(reads, mods, randomize="genome", genome="hg38.fa", regions="reads.bed",
+                     exclude="all_peaks.bed")                      # rest from random genomic windows
+K = tm.keep_features(train_reads, mods, randomize="genome", genome="hg38.fa", regions="train_reads.bed",
+                     exclude="all_peaks.bed", sample_from="train.bed")   # windows only from the training split
 K["sequences"], K["kept"], K["features"], K["attempts"], K["limit_reached"]
 ```
 Every match of every motif (both strands) in each read is kept at its position; all other bases are redrawn.
@@ -652,13 +656,57 @@ each match. Redrawing (`randomize`):
   Dinucleotide models are sampled exactly conditional on the kept bases on both sides of each stretch;
 - "shuffle": the read's other bases permuted (exact base counts per read);
 - "dinucleotide_shuffle": each stretch of other bases shuffled with the kept base on each side fixed (exact
-  dinucleotide counts per read, junctions included; a stretch at the read start keeps its first base).
+  dinucleotide counts per read, junctions included; a stretch at the read start keeps its first base);
+- "genome" (v1.4.0): the other bases are taken from a random genomic window of the read's length, at the same
+  positions, so the redrawn sequence has real genome structure (repeats, k-mer correlations, local GC) but carries
+  nothing from the reads. `regions`: one (chrom, start, end) per read (BED path in read order, or a list); with
+  `same_chromosome=True` (default) each window comes from the read's own chromosome, so train / test splits by
+  chromosome stay valid. Windows never overlap the reads' regions or `exclude` (BED path(s) or regions dict, e.g.
+  all peaks of the experiment, so no signal leaks in), contain no N (soft-masked bases are used as bases) and are
+  taken from a random strand; `match_gc` (default True): window GC within `gc_tolerance` (0.02, doubled after every
+  10 failed rounds) of the read's GC. `sample_from` (BED path(s) or regions dict): windows lie entirely inside
+  these regions, for train / validation / test splits by region: run `keep_features` once per split with that
+  split's BED, so no filler sequence comes from another split (from a BAM: `bedtools bamtobed -i train.bam |
+  bedtools merge > train.bed`). `genome_windows` (20) windows are drawn per read and tried in turn by
+  `rescan`. 339 K562 ATAC peaks (200 bp) on hg38: 13 s (mostly reading the genome), GC 0.556 -> 0.555.
+
+**The approach.** Feature keeping builds a version of the data in which a chosen set of features (motif matches)
+is exactly as in the real sequences, at the same positions and in the same reads, while everything else is
+replaced by sequence that carries no information about the experiment. Any difference between the real and the
+feature-kept data can then only come from what was not kept. This makes it a direct test of a hypothesis of the
+form "these features explain the data".
+
+Two main uses:
+
+- **Are all features detected?** Keep only the motifs that were found (by autoseed, from model attributions, or
+  from a database), redraw the rest, and compare the kept data with the real data: in the measured readout
+  (e.g. activity predicted by a trained model, or a reporter library synthesized from the kept sequences), or by
+  mining motifs again from real vs kept sequences. If the kept data reproduce the real data, the motif set is
+  complete; the remaining difference measures, and can be mined for, the features that were missed.
+- **Does a model use correlated features?** In real sequences, binding sites come with correlated sequence
+  features: GC and CpG content, flanking composition, repeats, co-occurring motifs. A model can predict well by
+  learning these correlates instead of the sites themselves, and it then fails when the correlation changes
+  (another cell type, synthetic sequences, variants). Train the model on feature-kept data, where only the kept
+  motifs carry information, and test it on real held-out data: performance close to a model trained on real data
+  means the kept motifs are sufficient and the model did not need the correlates. Conversely, a model trained on
+  real data that loses much of its performance on feature-kept data relied on something other than the kept
+  motifs (missed motifs or correlates; mining its attributions, `attribution_motifs`, tells which). Motifs other
+  than the kept ones in the attributions of a model trained on kept data are overfitting to the redrawn sequence.
+
+Practical points: keep features in positives and negatives alike, or the model can learn "redrawn vs real" instead
+of the biology. Compare redraw modes: "shuffle" and "dinucleotide_shuffle" keep each read's composition exactly,
+"model" keeps it on average, and "genome" keeps real genome structure (repeats, k-mer correlations, local GC) that is
+not associated with the experiment; a model that separates model- or shuffle-redrawn sequence from real sequence
+has learned the background model's flaws, which "genome" does not offer. With "genome", use `same_chromosome`
+(chromosome splits) or `sample_from` (region splits), so that no filler sequence comes from the test or validation
+data.
 `rescan` (default on, as genint; genint -nofilter = False): a read is redrawn until no window containing a
 redrawn base matches, up to `max_attempts`. Non-ACGT bases are kept and never match (genint reads them as A).
 In C, threaded; results depend only on `seed`. 50,787 80-bp reads, 10 motifs: 0.8-1.7 s on 2 CPUs (genint 2.7 s).
 Tests: features identical to genint-PWM -keepfeatures -threshold (`tests/test_keepfeatures_vs_genint.py`: 149 and
 1,023 features at p 10^-3.5 and 10^-2.5); random-threshold match rate, ADM / PFM sampling frequencies, the exact
-conditioning, shuffle compositions and thread independence in `tests/test_quick.py`.
+conditioning, shuffle compositions, genome windows (same chromosome, outside the read's region and `exclude`)
+and thread independence in `tests/test_quick.py`.
 
 ## 12. Region masks: peaks, promoters, repeats
 

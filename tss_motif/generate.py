@@ -391,6 +391,15 @@ def write_adm(path, adm):
             f.write("\t".join("%.3f" % x for x in adm["mono"][i]) + "\tADM_MONO_%s\n" % b)
 
 
+def _kf_cand(cand, k):
+    """ADDED: hand the genome windows (mode 3) to the C library (pointer kept alive by the caller)"""
+    import ctypes
+    from . import _lib
+    g = _lib.tss_keep_features_set_candidates
+    g.argtypes = [ctypes.c_void_p, ctypes.c_int]; g.restype = None
+    g(cand.ctypes.data if cand is not None else None, int(k))
+
+
 def _kf_lib():
     import ctypes
     from . import _lib
@@ -405,9 +414,163 @@ def _kf_lib():
     return f
 
 
+def _fasta_records(path):
+    """ADDED: (name, bytes) per FASTA record, streamed (.gz ok)"""
+    op = gzip.open if str(path).endswith(".gz") else open
+    name, buf = None, []
+    with op(path, "rb") as fh:
+        for line in fh:
+            if line.startswith(b">"):
+                if name is not None:
+                    yield name, b"".join(buf)
+                name, buf = line[1:].split()[0].decode(), []
+            elif name is not None:
+                buf.append(line.rstrip())
+    if name is not None:
+        yield name, b"".join(buf)
+
+
+def _region_list(regions, n):
+    """ADDED: per-read (chrom, start, end) from a BED path (lines in read order) or a list of tuples"""
+    if regions is None:
+        return None
+    if isinstance(regions, (str, bytes)) or hasattr(regions, "__fspath__"):
+        op = gzip.open if str(regions).endswith(".gz") else open
+        out = []
+        with op(regions, "rt") as fh:
+            for line in fh:
+                if not line.strip() or line.startswith(("#", "track", "browser")):
+                    continue
+                f = line.split()
+                out.append((f[0], int(f[1]), int(f[2])))
+    else:
+        out = [(str(c), int(s), int(e)) for c, s, e in regions]
+    if len(out) != n:
+        raise ValueError("regions: %d lines for %d sequences (one region per sequence, same order)" % (len(out), n))
+    return out
+
+
+def _merge_intervals(parts):
+    """ADDED: list of (starts, ends) arrays -> merged, sorted (starts, ends)"""
+    s = np.concatenate([p[0] for p in parts]); e = np.concatenate([p[1] for p in parts])
+    o = np.argsort(s, kind="stable"); s, e = s[o], e[o]
+    ms, me = [], []
+    for a, b in zip(s.tolist(), e.tolist()):
+        if ms and a <= me[-1]:
+            me[-1] = max(me[-1], b)
+        else:
+            ms.append(a); me.append(b)
+    return np.array(ms, np.int64), np.array(me, np.int64)
+
+
+def _regions_by_chrom(spec):
+    """ADDED: BED path(s) / regions dict(s) -> {chrom: [(starts, ends), ...]}"""
+    from . import read_regions
+    out = {}
+    for x in ([] if spec is None else ([spec] if isinstance(spec, (str, bytes, dict)) or hasattr(spec, "__fspath__")
+                                       else list(spec))):
+        rr = x if isinstance(x, dict) else read_regions(x)[0]
+        for c, (s, e) in rr.items():
+            out.setdefault(c, []).append((np.asarray(s, np.int64), np.asarray(e, np.int64)))
+    return out
+
+
+def _genome_windows(genome, codes, regs, exclude, K, match_gc, tol, same_chrom, rng, sample_from=None):
+    """ADDED: K random genomic windows per read (read length, ACGT only, soft-masked bases used as bases, random
+    strand), outside `exclude` and the reads' own regions; same chromosome as the read (regs) or anywhere
+    (chromosomes without "_", not chrM, by length); GC within tol of the read's (widened x2 every 10 rounds)."""
+    n = len(codes)
+    Ls = np.array([len(c) for c in codes], np.int64)
+    gcs = np.array([np.isin(c, (1, 2)).sum() / max(int((c < 4).sum()), 1) for c in codes])
+    ex = _regions_by_chrom(exclude)
+    allow = None                                         # sample_from: windows lie entirely inside these regions
+    if sample_from is not None:
+        allow = {c: _merge_intervals(v) for c, v in _regions_by_chrom(sample_from).items()}
+    if regs is not None:
+        for c, s, e in regs:
+            ex.setdefault(c, []).append((np.array([s], np.int64), np.array([e], np.int64)))
+    merged = {c: _merge_intervals(parts) for c, parts in ex.items()}
+    out = [np.zeros((K, int(L)), np.uint8) for L in Ls]
+    filled = np.zeros((n, K), bool)
+    lut = np.full(256, 4, np.uint8)
+    for i, ch in enumerate(b"ACGT"):
+        lut[ch] = i; lut[ch + 32] = i
+    by_chrom = {}
+    if same_chrom:
+        for r, (c, _, _) in enumerate(regs):
+            by_chrom.setdefault(c, []).append(r)
+    total = 0
+    for name, raw in _fasta_records(genome):
+        if allow is not None and name not in allow:
+            continue
+        if same_chrom:
+            if name not in by_chrom:
+                continue
+            todo = {r: list(range(K)) for r in by_chrom[name]}
+        else:
+            if "_" in name or name in ("chrM", "MT"):
+                continue
+            size = len(raw) if allow is None else int((allow[name][1] - allow[name][0]).sum())
+            if size <= 0:
+                continue
+            total += size
+            take = rng.random((n, K)) < size / total                # reservoir: uniform over (allowed) length
+            todo = {r: np.flatnonzero(take[r]).tolist() for r in range(n) if take[r].any()}
+        if not todo:
+            continue
+        arr = lut[np.frombuffer(raw, np.uint8)]
+        del raw
+        Lc = len(arr)
+        cg = np.zeros(Lc + 1, np.int32); np.cumsum((arr == 1) | (arr == 2), out=cg[1:])
+        cn = np.zeros(Lc + 1, np.int32); np.cumsum(arr == 4, out=cn[1:])
+        es, ee = merged.get(name, (np.zeros(0, np.int64), np.zeros(0, np.int64)))
+        for r, slots in todo.items():
+            L, need = int(Ls[r]), len(slots)
+            if Lc < L:
+                continue
+            if allow is not None:                                     # start positions inside allowed intervals
+                a_s, a_e = allow[name]
+                a_e = np.minimum(a_e, Lc)
+                w = a_e - a_s - L + 1
+                a_s, w = a_s[w > 0], w[w > 0]
+                if not len(w):
+                    continue
+                cw = np.cumsum(w)
+            got, t0 = [], tol
+            for rnd in range(200):
+                if allow is None:
+                    p = rng.integers(0, Lc - L + 1, 512)
+                else:
+                    u = rng.integers(0, int(cw[-1]), 512)
+                    j = np.searchsorted(cw, u, "right")
+                    p = a_s[j] + (u - (cw[j] - w[j]))
+                ok = cn[p + L] == cn[p]
+                if len(es):
+                    i = np.searchsorted(ee, p, "right")
+                    ok &= ~((i < len(es)) & (es[np.minimum(i, len(es) - 1)] < p + L))
+                if match_gc:
+                    ok &= np.abs((cg[p + L] - cg[p]) / L - gcs[r]) <= t0
+                got.extend(p[ok][:need - len(got)].tolist())
+                if len(got) >= need:
+                    break
+                if rnd % 10 == 9:
+                    t0 *= 2
+            for k, p0 in zip(slots, got):
+                w = arr[p0:p0 + L]
+                out[r][k] = (3 - w[::-1]) if rng.random() < 0.5 else w
+                filled[r, k] = True
+        del arr, cg, cn
+    if not filled.all():
+        bad = np.flatnonzero(~filled.all(axis=1))
+        raise ValueError("no genome windows for %d reads (first: %d; chromosome missing from the genome, too short or "
+                         "fully excluded or outside sample_from)" % (len(bad), int(bad[0])))
+    return np.ascontiguousarray(np.concatenate([o.ravel() for o in out]), np.uint8)
+
+
 def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_flanks=0, randomize="model",
                   background=None, order=1, position_specific=False, rescan=True, max_attempts=10000, seed=0,
-                  threads=None):
+                  threads=None, genome=None, regions=None, exclude=None, same_chromosome=True, match_gc=True,
+                  gc_tolerance=0.02, genome_windows=20, sample_from=None):
     """genint-PWM -keepfeatures, in C: keep every motif match in each read and redraw all other bases.
 
     sequences   file (FASTA or one per line) or list of str
@@ -428,6 +591,18 @@ def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_fla
                 genint's 80bak.pfm) or 4 x L array (position-specific, order 0; the read length must equal L);
                 4 base frequencies (order 0) or a 4 x 4 dinucleotide count/frequency table (order 1) for all
                 positions. Order 1 is sampled exactly conditional on the kept bases on both sides.
+                "genome"   (ADDED) bases of a random genomic window of the read's length, same positions (real
+                           genome structure: repeats, k-mer correlations; nothing from the reads). genome = FASTA
+                           (.gz ok; soft-masked bases used as bases, windows with N skipped, random strand);
+                           regions = one (chrom, start, end) per read, BED path in read order or list: the window
+                           comes from the read's chromosome (same_chromosome=True, keeps chromosome train / test
+                           splits) and never overlaps the reads' regions or `exclude` (BED path(s) / dict, e.g. all
+                           peaks); same_chromosome=False: anywhere (chromosomes without "_", not chrM). match_gc:
+                           window GC within gc_tolerance of the read's (doubled every 10 failed rounds).
+                           sample_from: BED path(s) / regions dict: windows lie entirely inside these regions
+                           (e.g. the training split; run once per split).
+                           genome_windows windows are drawn per read; rescan tries them in turn (at most that many
+                           attempts; limit_reached if all create a match).
     rescan      as genint (default on): redraw a read until no window containing a redrawn base matches
                 (fresh thresholds), up to max_attempts (genint -nofilter = rescan=False)
     Non-ACGT bases are kept and never part of a match. Results depend only on seed (not on threads).
@@ -453,9 +628,9 @@ def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_fla
         flat.append((m / tot).ravel()); pw.append(m.shape[1])
     if threshold not in ("random", "fixed"):
         raise ValueError('threshold must be "random" or "fixed"')
-    modes = {"model": 0, "shuffle": 1, "dinucleotide_shuffle": 2}
+    modes = {"model": 0, "shuffle": 1, "dinucleotide_shuffle": 2, "genome": 3}
     if randomize not in modes:
-        raise ValueError('randomize must be "model", "shuffle" or "dinucleotide_shuffle"')
+        raise ValueError('randomize must be "model", "shuffle", "dinucleotide_shuffle" or "genome"')
     mode = modes[randomize]
     lengths = np.array([len(c) for c in codes], np.int64)
     est, Lm, ordr = 0, 0, int(order)
@@ -498,6 +673,17 @@ def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_fla
     if mono is None:
         mono, trans = np.full(4, 0.25), np.full(16, 0.25)
     mono = np.ascontiguousarray(mono, float); trans = np.ascontiguousarray(trans, float)
+    cand = None
+    if mode == 3:                                       # ADDED: genome windows, drawn with their own seeded stream
+        if genome is None:
+            raise ValueError('randomize="genome" needs genome=')
+        regs = _region_list(regions, n)
+        if same_chromosome and regs is None:
+            raise ValueError("same_chromosome=True needs regions= (one per read), or use same_chromosome=False")
+        if int(genome_windows) < 1:
+            raise ValueError("genome_windows must be >= 1")
+        cand = _genome_windows(genome, codes, regs, exclude, int(genome_windows), bool(match_gc), float(gc_tolerance),
+                               bool(same_chromosome), np.random.default_rng([int(seed) & 0xFFFFFFFF, 3]), sample_from)
     off = np.zeros(n + 1, np.int64); off[1:] = np.cumsum(lengths)
     seq = np.ascontiguousarray(np.concatenate(codes) if n else np.zeros(0, np.uint8), np.uint8)
     seq = np.minimum(seq, 4).astype(np.uint8)
@@ -507,6 +693,7 @@ def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_fla
     att = np.zeros(max(n, 1), np.int32); lim = np.zeros(max(n, 1), np.uint8); nfe = np.zeros(max(n, 1), np.int32)
     nthreads = threads or os.cpu_count() or 1
     f = _kf_lib()
+    _kf_cand(cand, int(genome_windows) if cand is not None else 0)
     cap = max(1024, 4 * n)
     while True:
         feat = np.zeros(4 * cap, np.int32)
@@ -519,6 +706,7 @@ def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_fla
         if rc <= cap:
             break
         cap = int(rc)                                  # rerun with room for all features (same seed: same result)
+    _kf_cand(None, 0)
     feat = feat[:4 * rc].reshape(-1, 4)
     feats = [[] for _ in range(n)]
     for r, m, st, sd in feat:

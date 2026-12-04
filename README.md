@@ -5,7 +5,7 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.3.0; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.4.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Theoretical basis
@@ -42,9 +42,17 @@ gives 1 : 1 : 1 : 1, i.e. 25 % per base: no motif. The same bias inflates real m
 than the data support. An ADM is built the same way for adjacent pairs: a pair is
 counted only when every other position matches (`adm_outside=0`).
 
-**Shard extension.** Binding energy is roughly additive, so affinity falls multiplicatively with each mismatch. Enriched
-sequences form a thin, elongated region (a "shard") along the consensus, with a few tolerated directions. Noise is
-isotropic.
+**Shard extension: signal is low-dimensional, noise is not.** In experimental data, noise affects every measured
+dimension. Here, sampling noise changes the count of every k-mer, so from any point in sequence space it spreads equally
+in all directions: every base at every position. Noise therefore fills a high-dimensional sphere.
+
+A PWM describes a much lower-dimensional object. Binding energy is roughly additive, so affinity falls
+multiplicatively with each mismatch. Enriched sequences form a thin, elongated region along the consensus (a
+"shard"), with only a few tolerated directions at each position. We therefore look for shards, not hyperspheres.
+
+Long k-mers have low counts and so high sampling noise. Instead of smoothing over a sphere, which would mix noise into
+the signal, we subtract: the count expected for a filled sphere (noise) is subtracted from the best shard (a candidate
+local-maximum seed).
 
 When a seed with excess E0 is extended by n bases, two outcomes are possible:
 - If the added positions carry no information, the excess splits evenly: each extension keeps E0 / 4^n (the "sphere"
@@ -52,7 +60,17 @@ When a seed with excess E0 is extended by n bases, two outcomes are possible:
 - If they carry information, one extension keeps more.
 
 The score is therefore excess − E0 / 4^n. It is a subtraction in count units, so it can be compared directly with
-Poisson noise: an extension must exceed it by z standard deviations. The chosen extension is the local maximum of this
+Poisson noise: an extension must exceed it by z standard deviations.
+
+**Why subtraction rather than division.** Enrichment is naturally a ratio (signal / background, or a k-mer's count
+relative to its parent's), and for perfectly measured data division is the correct choice. In that case it also finds
+the same local maxima as subtraction. With sampling noise the two behave very differently:
+- A ratio of small counts is dominated by noise: 3 vs 0 counts is an "infinite" enrichment. Ratios therefore favour
+  rare, long, noisy k-mers.
+- A difference is in count units. Its noise grows only as the square root of the counts, so it can be tested directly
+  against Poisson error, and a few chance counts cannot produce a large value.
+
+Excess counts are used throughout (seeds, extension, refinement) for this reason. The chosen extension is the local maximum of this
 score on the graph of k-mers that contain the seed. This is the same local-maximum principle as above, applied along
 the seed's own extensions: the longest extension that still carries information. It is one pass with no iteration, so
 the seed's core cannot drift to another binding mode. The PWM is then built once from it with the multinomial rule.
@@ -114,7 +132,7 @@ G = tm.generate_sequences(M, 50000, seed=1)
 tm.compare_sequences("peaks.fa", G, M)["kmers"][6]["r"]
 # ADMs (adjacent dinucleotide models) in a separate autoseed track; is the ADM better than the PWM?
 [(m["refined_seed"], m["adm_better"], m["adm_note"]) for m in a["adm_motifs"]]; tm.write_results(a, "out/run1")
-# genint -keepfeatures: keep motif matches, redraw the rest (model / ADM / PFM / per-read shuffles)
+# genint -keepfeatures: keep motif matches, redraw the rest (model / ADM / PFM / per-read shuffles / genome windows)
 K = tm.keep_features("sig.seq", [m["counts"] for m in a["motifs"]], background="bg.adm")
 
 # restrict genome scans / k-mer counts to BED regions (peaks, promoters) and/or exclude regions (repeats)

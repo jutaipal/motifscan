@@ -1,5 +1,17 @@
 # Changes
 
+## v1.4.0 (2026-12-04)
+
+### New
+- `keep_features(randomize="genome", genome=, regions=, exclude=, same_chromosome=True, match_gc=True)`: the
+  non-kept bases come from random genomic windows of the read's length (same chromosome by default, outside the
+  reads' regions and `exclude`, GC-matched, random strand; `sample_from=` BED: only inside these regions, e.g.
+  the training split); a control for sequence models with real genome structure in the redrawn sequence.
+  Existing modes unchanged.
+- docs/GUIDE.md: the feature-keeping approach and its uses (is a motif set complete; does a model rely on
+  correlated features rather than the kept motifs).
+- Tests: genome-window redraw and `sample_from` (tests/test_quick.py); genome mode in tests/asan_keepfeat.c.
+
 ## v1.3.0 (2026-12-03)
 
 ### New

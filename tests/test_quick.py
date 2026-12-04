@@ -441,3 +441,68 @@ def test_shard_extension_rule_brute_force(tmp_path):
         assert bool(E["high"][i]) == bool(hi), (k, score)
         n += 1
     assert n >= 6
+
+
+def test_keep_features_genome_windows(tmp_path):
+    """randomize="genome": kept bases unchanged; every redrawn stretch = one window of the read's chromosome (either
+    strand) outside the read's own region and `exclude`; GC matched; independent of threads"""
+    rnd = random.Random(9)
+    chroms = {c: "".join(rnd.choice("ACGT") for _ in range(L)) for c, L in (("chrA", 6000), ("chrB", 4000))}
+    g = _write_fasta(tmp_path / "g.fa", list(chroms.items()))
+    ets = _mat(ETS)
+    reads, regs = [], []
+    for i in range(60):
+        c = "chrA" if i % 2 else "chrB"
+        s0 = rnd.randrange(0, len(chroms[c]) - 60)
+        w = chroms[c][s0:s0 + 60]
+        if i % 3 == 0:
+            p = rnd.randrange(0, 50); w = w[:p] + ETS + w[p + 9:]
+        reads.append(w); regs.append((c, s0, s0 + 60))
+    exclude = {"chrA": ([0], [3000])}
+    k = tm.keep_features(reads, [ets], randomize="genome", genome=g, regions=regs, exclude=exclude, seed=3, threads=2)
+    rc = lambda x: x[::-1].translate(str.maketrans("ACGT", "TGCA"))
+    for w, o, m, (c, s0, e0) in zip(reads, k["sequences"], k["kept"], regs):
+        assert all(a == b for a, b, f in zip(w, o, m) if f)
+        free = [i for i in range(60) if m[i] == 0]
+        hits = [(st, sd) for sd, gs in ((0, chroms[c]), (1, rc(chroms[c]))) for st in range(len(gs) - 59)
+                if all(gs[st + i] == o[i] for i in free)]
+        assert hits, "redrawn bases are not one window of the read's chromosome"
+        st, sd = hits[0]
+        pos = st if sd == 0 else len(chroms[c]) - 60 - st
+        assert not (pos < e0 and pos + 60 > s0)                     # not the read's own region
+        if c == "chrA" and len(hits) == 1:
+            assert pos >= 3000                                       # not in the excluded part
+    assert k["sequences"] == tm.keep_features(reads, [ets], randomize="genome", genome=g, regions=regs,
+                                              exclude=exclude, seed=3, threads=1)["sequences"]
+    with pytest.raises(ValueError):
+        tm.keep_features(reads, [ets], randomize="genome", genome=g)   # same_chromosome needs regions
+
+
+def test_keep_features_genome_sample_from(tmp_path):
+    """sample_from: every genome window lies entirely inside the given regions (e.g. the training split)"""
+    rnd = random.Random(11)
+    chroms = {c: "".join(rnd.choice("ACGT") for _ in range(L)) for c, L in (("chrA", 6000), ("chrB", 4000))}
+    g = _write_fasta(tmp_path / "g.fa", list(chroms.items()))
+    reads, regs = [], []
+    for i in range(40):
+        c = "chrA" if i % 2 else "chrB"
+        s0 = rnd.randrange(0, len(chroms[c]) - 50)
+        reads.append(chroms[c][s0:s0 + 50]); regs.append((c, s0, s0 + 50))
+    allow = {"chrA": ([3500], [5000]), "chrB": ([200], [400])}
+    rc = lambda x: x[::-1].translate(str.maketrans("ACGT", "TGCA"))
+    for same in (True, False):
+        k = tm.keep_features(reads, [_mat(ETS)], randomize="genome", genome=g, regions=regs, same_chromosome=same,
+                             sample_from=allow, match_gc=False, seed=2)
+        for o, m, (c, _, _) in zip(k["sequences"], k["kept"], regs):
+            free = [i for i in range(50) if m[i] == 0]
+            ok = False
+            for cc, (ss, ee) in allow.items():
+                for sd, gs in ((0, chroms[cc]), (1, rc(chroms[cc]))):
+                    for st in range(len(gs) - 49):
+                        pos = st if sd == 0 else len(chroms[cc]) - 50 - st
+                        if ss[0] <= pos and pos + 50 <= ee[0] and (cc == c or not same) and \
+                                all(gs[st + i] == o[i] for i in free):
+                            ok = True; break
+                    if ok: break
+                if ok: break
+            assert ok, "window outside sample_from"

@@ -48,12 +48,18 @@ static inline uint64_t kf_next(kf_rng *r)
 static inline double kf_unif(kf_rng *r) { return (double)(kf_next(r) >> 11) * 0x1.0p-53; }   /* [0, 1) */
 static inline int kf_below(kf_rng *r, int n) { return (int)(kf_unif(r) * n); }               /* 0 .. n-1 */
 
+/* ADDED: mode 3 (genome): per read ncand candidate windows of the read's length (codes 0..3), concatenated
+   [read r: cand + off[r] * ncand, window a at + a * L]; attempt a uses window (a - 1); set before the call */
+static const unsigned char *kf_cand; static int kf_ncand;
+void tss_keep_features_set_candidates(const unsigned char *cand, int ncand) { kf_cand = cand; kf_ncand = ncand; }
+
 typedef struct {
     /* input */
     const unsigned char *seq; const int64_t *off; int n;
     const double *pwm; const int *pw; const int64_t *poff; int nm; const double *scale;
     int fixed_thr, flanks, mode, order, Lm, rescan, max_attempts; uint64_t seed;
     const double *mono, *trans;                    /* model (mode 0) */
+    const unsigned char *cand; int ncand;          /* genome windows (mode 3) */
     /* output */
     unsigned char *out, *mask; int *attempts; unsigned char *limit; int *nfeat;
     /* per-thread */
@@ -229,6 +235,9 @@ static void *kf_redraw(void *arg)
                     kf_model_stretch(J, o, L, i, e, beta, &rng);
                     i = e + 1;
                 }
+            } else if (J->mode == 3) {                           /* ADDED: genome window */
+                const unsigned char *c = J->cand + J->off[r] * J->ncand + (int64_t)(att - 1) * L;
+                for (int i = 0; i < L; i++) if (mk[i] == 0) o[i] = c[i];
             } else if (J->mode == 1) {
                 for (int k = 0; k < nfree; k++) pool[k] = s[pos[k]];
                 for (int k = nfree - 1; k > 0; k--) { int j = kf_below(&rng, k + 1); unsigned char x = pool[k]; pool[k] = pool[j]; pool[j] = x; }
@@ -247,7 +256,7 @@ static void *kf_redraw(void *arg)
                 }
             }
             found = J->rescan ? kf_new_match(J, o, mk, L, &rng) : 0;
-        } while (found && att < J->max_attempts);
+        } while (found && att < J->max_attempts && (J->mode != 3 || att < J->ncand));
         J->attempts[r] = att; J->limit[r] = (unsigned char)(found != 0);
     }
     free(beta); free(pool); free(ed); free(tmp); free(pos);
@@ -266,7 +275,8 @@ long tss_keep_features(const unsigned char *seq, const int64_t *off, int n,
                        unsigned char *out, unsigned char *mask_out, int *attempts, unsigned char *limit,
                        int *nfeat, int *feat_out, long cap)
 {
-    if (n < 0 || nm < 0 || mode < 0 || mode > 2 || order < 0 || order > 1 || Lm < 0 || max_attempts < 1 || target_p <= 0) return -2;
+    if (mode == 3 && (!kf_cand || kf_ncand < 1)) return -2;
+    if (n < 0 || nm < 0 || mode < 0 || mode > 3 || order < 0 || order > 1 || Lm < 0 || max_attempts < 1 || target_p <= 0) return -2;
     if (mode == 0 && Lm > 0)
         for (int r = 0; r < n; r++) if (off[r + 1] - off[r] != Lm) return -2;
     if (nthreads < 1) nthreads = 1;
@@ -292,6 +302,7 @@ long tss_keep_features(const unsigned char *seq, const int64_t *off, int n,
         J->seq = seq; J->off = off; J->n = n; J->pwm = pwm; J->pw = pw; J->poff = poff; J->nm = nm; J->scale = scale;
         J->fixed_thr = fixed_thr; J->flanks = flanks; J->mode = mode; J->order = order; J->Lm = Lm;
         J->rescan = rescan; J->max_attempts = max_attempts; J->seed = seed; J->mono = mono; J->trans = trans;
+        J->cand = kf_cand; J->ncand = kf_ncand;
         J->out = out; J->mask = mask_out; J->attempts = attempts; J->limit = limit; J->nfeat = nfeat;
         J->r0 = (int)((int64_t)n * t / nthreads); J->r1 = (int)((int64_t)n * (t + 1) / nthreads);
     }
