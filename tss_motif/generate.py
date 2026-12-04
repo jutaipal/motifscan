@@ -564,7 +564,7 @@ def _genome_windows(genome, codes, regs, exclude, K, match_gc, tol, same_chrom, 
         bad = np.flatnonzero(~filled.all(axis=1))
         raise ValueError("no genome windows for %d reads (first: %d; chromosome missing from the genome, too short or "
                          "fully excluded or outside sample_from)" % (len(bad), int(bad[0])))
-    return np.ascontiguousarray(np.concatenate([o.ravel() for o in out]), np.uint8)
+    return np.ascontiguousarray(np.concatenate([o.ravel() for o in out]) if n else np.zeros(1), np.uint8)
 
 
 def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_flanks=0, randomize="model",

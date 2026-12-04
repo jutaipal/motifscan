@@ -697,7 +697,15 @@ Practical points: keep features in positives and negatives alike, or the model c
 of the biology. Compare redraw modes: "shuffle" and "dinucleotide_shuffle" keep each read's composition exactly,
 "model" keeps it on average, and "genome" keeps real genome structure (repeats, k-mer correlations, local GC) that is
 not associated with the experiment; a model that separates model- or shuffle-redrawn sequence from real sequence
-has learned the background model's flaws, which "genome" does not offer. With "genome", use `same_chromosome`
+has learned the background model's flaws, which "genome" does not offer.
+
+Test (K562 top-10k ATAC peaks, 200 bp, 14 autoseed motifs kept; autoseed on real peaks vs their kept version):
+with "genome" filler 4 residual motifs remain (an SPI1 variant, a THAP11 variant, GC-rich, RUNX-like); when the
+GATA motif is left out of the kept set, GATA is recovered (database match 0.61). With "dinucleotide_shuffle" the
+residual is 16-17 motifs dominated by genome structure the shuffle destroys (poly-T, TG repeats, low-complexity
+k-mers), and the left-out GATA is not among them. A 6-mer logistic regression (peaks vs dinucleotide-matched
+genome, trained on even, tested on odd chromosomes) has AUC 0.85 on real data and 0.63 on feature-kept data: the
+14 kept motifs at p 10^-3.5 explain about a third of what the model uses. With "genome", use `same_chromosome`
 (chromosome splits) or `sample_from` (region splits), so that no filler sequence comes from the test or validation
 data.
 `rescan` (default on, as genint; genint -nofilter = False): a read is redrawn until no window containing a
