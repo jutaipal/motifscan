@@ -5,8 +5,62 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.0.1; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.3.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
+
+## Theoretical basis
+
+Motif mining follows three principles. Each one is a statement about how binding sites are distributed in sequence space.
+
+**Local maxima (seeds).** A binding mode gives an enrichment peak in k-mer space. k-mers that partly overlap the optimal
+site, or carry a mismatch, are also enriched, but less. A k-mer whose excess count (signal − scaled background) is higher
+than that of every neighbour is a *local maximum*. Neighbours are k-mers one substitution away, shifted by one base, or one
+base longer or shorter (compared at a length cutoff). Each independent binding mode (a monomer, a dimer with a given
+spacing, a secondary specificity) gives its own local maximum. Seeds therefore represent distinct modes rather than
+variants of the strongest one. This is the Autoseed approach of Nitta et al. (2015), which uses the Huddinge distance:
+substitutions plus shifts.
+
+**Multinomial PWM counting.** A PWM assumes that positions contribute independently. Under that assumption, the
+distribution of bases at one position can be measured without bias from sites that match the seed at all *other*
+positions (Jolma et al. 2013, Fig. 1B):
+- An exact match adds to every column.
+- A site with one mismatch adds only to its mismatched column.
+
+Selecting sites by the seed then does not bias the column being measured, because that column is the only free one.
+Random sequence gives background frequencies, not a motif.
+
+The simpler approach fails: collect all sites within one mismatch of the seed, align them and count bases per
+column. Each column is then counted from sites that were selected *because* they match the seed there, so the seed
+comes back by construction.
+
+In random sequence, take an 8-base seed. For every exact match there are 24 one-mismatch sites (8 positions × 3
+bases). A given column is mismatched in only 3 of these 25, so it shows the seed base at 22/25 = 88 %. The flanks
+come out at background. The result is a clean, specific-looking 8-base motif from sequence that contains none.
+
+The multinomial rule counts the same column only from the exact match and the 3 sites mismatched at that column. That
+gives 1 : 1 : 1 : 1, i.e. 25 % per base: no motif. The same bias inflates real motifs, making them look more specific
+than the data support. An ADM is built the same way for adjacent pairs: a pair is
+counted only when every other position matches (`adm_outside=0`).
+
+**Shard extension.** Binding energy is roughly additive, so affinity falls multiplicatively with each mismatch. Enriched
+sequences form a thin, elongated region (a "shard") along the consensus, with a few tolerated directions. Noise is
+isotropic.
+
+When a seed with excess E0 is extended by n bases, two outcomes are possible:
+- If the added positions carry no information, the excess splits evenly: each extension keeps E0 / 4^n (the "sphere"
+  share).
+- If they carry information, one extension keeps more.
+
+The score is therefore excess − E0 / 4^n. It is a subtraction in count units, so it can be compared directly with
+Poisson noise: an extension must exceed it by z standard deviations. The chosen extension is the local maximum of this
+score on the graph of k-mers that contain the seed. This is the same local-maximum principle as above, applied along
+the seed's own extensions: the longest extension that still carries information. It is one pass with no iteration, so
+the seed's core cannot drift to another binding mode. The PWM is then built once from it with the multinomial rule.
+
+Nitta KR, Jolma A, Yin Y, et al. (2015) Conservation of transcription factor binding specificities across 600 million
+years of bilateria evolution. *eLife* 4:e04837.
+Jolma A, Yan J, Whitington T, et al. (2013) DNA-binding specificities of human transcription factors. *Cell*
+152:327–339.
 
 ## Install
     pip install .                                   # from this folder (needs gcc)
@@ -58,6 +112,10 @@ x, s = tm.load_attributions("shap.h5"); r = tm.attribution_motifs(x, s, sign="bo
 M = tm.fit_generative_model("peaks.fa", a["motifs"], markov_order=2)
 G = tm.generate_sequences(M, 50000, seed=1)
 tm.compare_sequences("peaks.fa", G, M)["kmers"][6]["r"]
+# ADMs (adjacent dinucleotide models) in a separate autoseed track; is the ADM better than the PWM?
+[(m["refined_seed"], m["adm_better"], m["adm_note"]) for m in a["adm_motifs"]]; tm.write_results(a, "out/run1")
+# genint -keepfeatures: keep motif matches, redraw the rest (model / ADM / PFM / per-read shuffles)
+K = tm.keep_features("sig.seq", [m["counts"] for m in a["motifs"]], background="bg.adm")
 
 # restrict genome scans / k-mer counts to BED regions (peaks, promoters) and/or exclude regions (repeats)
 tm.count_kmers("hg38.fa", k=10, regions="peaks.narrowPeak", exclude="repeats.bed", summit=100)
@@ -82,4 +140,6 @@ Cutoffs: global `frac` (min + frac*(max-min), default 0.8) or `score`; per-motif
     python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == reference
     python tests/test_bestmotif_vs_cli.py BESTMOTIF query.pfm db_dir   # best_motif == bestmotif program
     python tests/test_attribution.py bg.seq sig.seq                # attribution_motifs (synthetic attributions)
+    python tests/test_adm_vs_spacek.py SPACEK bg40.seq sig40.seq 40 CCGGAAGT   # ADMs == spacek40
+    python tests/test_keepfeatures_vs_genint.py GENINT bg.pfm reads.seq 3.5 m1.pfm ...   # == genint -keepfeatures
     python tests/test_bestmotif_vs_cli.py BESTMOTIF q1.pfm q2.pfm          # best_motif == bestmotif

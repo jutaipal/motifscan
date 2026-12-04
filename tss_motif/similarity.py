@@ -7,6 +7,7 @@ filled with -0.60206, windows scanned as in fastKmerscore (the leftmost window i
 long double. CHANGED (only when fix_zero_columns=True, the default): a column whose counts are all zero
 is set to 0.25 per base; the program divides by zero there and returns nan.
 """
+import collections
 import itertools
 import numpy as np
 
@@ -61,12 +62,36 @@ def _cosine(a, b):
     return float(xy / (np.sqrt(yy) * np.sqrt(xx)))
 
 
-def motif_similarity(pwm_a, pwm_b, kmer_length=None, second_length=None, gapped=6, fix_zero_columns=True):
+_GCACHE = collections.OrderedDict()                     # ADDED: gapped score vectors per (matrix, max width)
+
+
+def _gapped_vector(M, max_w, gk, order):
+    key = (M.tobytes(), M.shape, max_w, gk)
+    v = _GCACHE.get(key)
+    if v is None:
+        half = _all_kmers(gk)
+        pairs = np.concatenate([np.repeat(half, len(half), axis=0), np.tile(half, (len(half), 1))], axis=1)
+        xs = []
+        for g in range(max_w - 2 * gk, -1, -1):
+            off = np.concatenate([np.arange(gk), np.arange(gk) + gk + g])
+            xs.append(_best_scores(M, pairs, off, order))
+        v = np.concatenate(xs) if xs else None
+        _GCACHE[key] = v
+        if len(_GCACHE) > 128:
+            _GCACHE.popitem(last=False)
+    else:
+        _GCACHE.move_to_end(key)
+    return v
+
+
+def motif_similarity(pwm_a, pwm_b, kmer_length=None, second_length=None, gapped=6, fix_zero_columns=True,
+                     only_gapped=False):
     """Similarity of two PWMs (count or frequency matrices, rows A C G T), as `motifsimilarity a b gapped 6`
     (default) or `motifsimilarity a b k1 k2` (gapped=None, kmer_length=k1, second_length=k2).
 
     Returns dict: first (k1-mer), second (k2-mer), gapped (gapped k-mer: two halves of gapped/2 bases with
     every gap that fits the wider PWM; None unless gapped), k1, k2. autoseed uses 'gapped' with gapped=6.
+    only_gapped=True: first / second not computed (None; faster). Gapped score vectors are cached per matrix.
     """
     a = _log_ratio(pwm_a, fix_zero_columns)
     b = _log_ratio(pwm_b, fix_zero_columns)
@@ -95,18 +120,16 @@ def motif_similarity(pwm_a, pwm_b, kmer_length=None, second_length=None, gapped=
         off, order = np.arange(k), list(range(k - 1, -1, -1))
         return _cosine(_best_scores(A, seqs, off, order), _best_scores(B, seqs, off, order))
 
-    first = ungapped(k1)
-    second = ungapped(k2) if k1 != k2 else first
+    if only_gapped and gapped is not None:
+        first = second = None
+    else:
+        first = ungapped(k1)
+        second = ungapped(k2) if k1 != k2 else first
     gap_sim = None
     if gapped is not None:
-        half = _all_kmers(gk)
-        pairs = np.concatenate([np.repeat(half, len(half), axis=0), np.tile(half, (len(half), 1))], axis=1)
-        xa, xb = [], []
         order = [i for kp in range(gk) for i in (2 * gk - 1 - kp, gk - 1 - kp)]   # kmer1 then kmer2 base
-        for g in range(max_w - 2 * gk, -1, -1):
-            off = np.concatenate([np.arange(gk), np.arange(gk) + gk + g])
-            xa.append(_best_scores(A, pairs, off, order)); xb.append(_best_scores(B, pairs, off, order))
-        gap_sim = _cosine(np.concatenate(xa), np.concatenate(xb)) if xa else float("nan")
+        xa, xb = _gapped_vector(A, max_w, gk, order), _gapped_vector(B, max_w, gk, order)
+        gap_sim = _cosine(xa, xb) if xa is not None else float("nan")
     return {"first": first, "second": second, "gapped": gap_sim, "k1": k1, "k2": k2,
             "gapped_length": gk * 2 if gapped is not None else None}
 

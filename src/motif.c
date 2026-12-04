@@ -113,7 +113,8 @@ return(0);
 short int Multinomial_add_to_pwm_from_bitstream(struct count_pwm *p, struct normalized_pwm *qp,
                                               short int match_position, double score, double cut_off,
                                               uint64_t *bitstream, uint64_t *temp_bitstream, size_t sequence_length,
-                                              struct normalized_pwm *background_pwm, double weight) {   /* CHANGED: weight */
+                                              struct normalized_pwm *background_pwm, double weight,     /* CHANGED: weight */
+                                              int last_base) {   /* CHANGED: 1 = also the read's first base (see loop) */
     
     //printf("\nDebugging add_to_pwm: seq_length=%zu, match_position=%d, pwm width=%d\n", sequence_length, match_position, (*p).width);
     
@@ -157,7 +158,9 @@ short int Multinomial_add_to_pwm_from_bitstream(struct count_pwm *p, struct norm
     pwm_position = 2 * FLANK_WIDTH + (*qp).width - offset;
     //printf("\nOffset: %i", offset);
     
-    for (; shifted_match_position + (*qp).width + FLANK_WIDTH >= 0 && sequence_length > 1; shifted_match_position--, sequence_length--)
+    /* CHANGED: localmax-motif stops at sequence_length > 1, so the first base of the oriented read is never added
+       (a site starting there loses that column); last_base = 1 (non-legacy) includes it, 0 = as the program */
+    for (; shifted_match_position + (*qp).width + FLANK_WIDTH >= 0 && sequence_length > (last_base ? 0u : 1u); shifted_match_position--, sequence_length--)
     {
 
         // shift collect bases from -10 until +10 bp flanking the seed match
@@ -488,13 +491,13 @@ static void *mm_worker(void *arg)
                     if (n1) {
                         matched += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, R, scratch, T->len, NULL, 1.0);
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, R, scratch, T->len, NULL, 1.0, 0);
                     }
                     uint64_t *second = n1 ? R : A;
                     if (Findpwmmatch_from_bitstream(&qp, cutoff, second, T->len, &m, la)) {
                         matched += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, second, scratch, T->len, NULL, 1.0);
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, second, scratch, T->len, NULL, 1.0, 0);
                     }
                 } else {
                     for (int s = 0; s < 2; s++) {
@@ -515,7 +518,7 @@ static void *mm_worker(void *arg)
                                 if (w->dinuc == 3) for (size_t j = s0; j + 1 < s1; j++) wt *= lf[cc[j] * 4 + cc[j + 1]];
                                 else for (size_t j = s0; j + 1 < s1; j++) wt *= d->dr[cc[j]][cc[j + 1]];
                             }
-                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, bs, scratch, T->len, NULL, wt);
+                            Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, bs, scratch, T->len, NULL, wt, 1);
                         }
                     }
                 }
@@ -567,3 +570,122 @@ int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomia
 void tss_motif_reads(void *h, long *out) { MotifData *d = h; out[0] = d->reads[0]; out[1] = d->reads[1]; }
 
 void tss_motif_dinuc_table(void *h, double *out) { MotifData *d = h; for (int x = 0; x < 4; x++) for (int y = 0; y < 4; y++) out[x * 4 + y] = d->dr[x][y]; }
+
+/* ========================================================================================================
+   ADDED: adjacent dinucleotide counts for ADMs, as spacek40 (Multinomial_add_to_dinucleotide_matrix with
+   multinomial 2): sites within 2 mismatches of the seed; the dinucleotide at seed positions j, j+1 of a site is
+   counted only if the site has no mismatch outside the pair (outside = 0, default; outside = k: sites within 2 + k
+   mismatches with at most k outside the pair). (spacek tests score > -2.0001 + c, c = pair
+   positions matching a non-N seed column: the same for seeds without N; for a pair next to an N column it
+   would also count sites with one mismatch elsewhere.)
+   one_per_read = 1: as spacek, only reads (tiles) with exactly one such site on both strands, a site found on
+   both strands (palindrome) counted once (forward; spacek alternates strands); 0: every site on both strands
+   (as the PWM counts). Pairs run over the site and FLANK_WIDTH bases each side (flank bases never mismatch):
+   out [nseeds][2 files][MM_OUTW - 1][16] counts (0 = background, 1 = signal), pair p = positions p - 5, p - 4
+   relative to the seed start (p = 0 .. width + 8); width[nseeds] = seed width; matched[nseeds * 2] = sites used.
+   ======================================================================================================== */
+typedef struct {
+    MotifData *d; const char *const *seeds; int nseeds; int one; atomic_int *next;
+    double *out; int *width; long *matched; int err; int outside;
+} AWork;
+
+static void *adm_worker(void *arg)
+{
+    AWork *w = arg;
+    MotifData *d = w->d;
+    struct match m;
+    m.position = malloc(sizeof(short int) * (d->maxlen + 16));
+    m.score = malloc(sizeof(double) * (d->maxlen + 16));
+    size_t *st = malloc(sizeof(size_t) * 2 * (d->maxlen + 16));
+    double *sc = malloc(sizeof(double) * 2 * (d->maxlen + 16));
+    int *sd = malloc(sizeof(int) * 2 * (d->maxlen + 16));
+    if (!m.position || !m.score || !st || !sc || !sd) { w->err = 1; goto out; }
+    for (;;) {
+        int si = atomic_fetch_add(w->next, 1);
+        if (si >= w->nseeds) break;
+        char seed[64];
+        snprintf(seed, sizeof seed, "%s", w->seeds[si]);
+        struct normalized_pwm qp;
+        normalized_pwm_init(&qp, (char *)"pwm_for_adm", 20, 0);
+        Iupac_to_pwm(&qp, seed);
+        int W = qp.width;
+        w->width[si] = W;
+        struct lookahead *la = NULL;
+        if (use_lookahead && (la = malloc(sizeof *la))) make_lookahead(&qp, la);
+        const double cutoff = 0 - 2.0 - w->outside - 0.0001;   /* 2 in the pair + outside elsewhere */
+        for (int f = 0; f < 2; f++) {
+            double *o = w->out + ((size_t)si * 2 + f) * (MM_OUTW - 1) * 16;
+            for (int k = 0; k < (MM_OUTW - 1) * 16; k++) o[k] = 0;
+            long used = 0;
+            for (int t = 0; t < d->ntiles[f]; t++) {
+                MTile *T = &d->tiles[f][t];
+                uint64_t *A = d->fw[f] + T->woff, *R = d->rv[f] + T->woff;
+                const uint8_t *cc = d->codes[f] + T->coff;
+                int ns = 0;
+                for (int s = 0; s < 2; s++) {
+                    short int n = Findpwmmatch_from_bitstream(&qp, cutoff, s ? R : A, T->len, &m, la);
+                    for (int i = 1; i <= n; i++) {
+                        size_t p = (size_t)m.position[i];
+                        size_t start = s ? T->len - p - W : p;
+                        if (start < T->own_lo || start >= T->own_hi) continue;
+                        if (w->one && s) {                 /* palindrome: same site on both strands -> once */
+                            int dup = 0;
+                            for (int k = 0; k < ns; k++) if (sd[k] == 0 && st[k] == start) { dup = 1; break; }
+                            if (dup) continue;
+                        }
+                        st[ns] = start; sc[ns] = m.score[i]; sd[ns] = s; ns++;
+                    }
+                }
+                if (w->one && ns != 1) continue;
+                for (int k = 0; k < ns; k++) {
+                    int b[64];                             /* site with FLANK_WIDTH bases each side, -1 = off tile */
+                    for (int j = -FLANK_WIDTH; j < W + FLANK_WIDTH; j++) {
+                        long q = sd[k] ? (long)st[k] + W - 1 - j : (long)st[k] + j;
+                        b[j + FLANK_WIDTH] = (q < 0 || q >= (long)T->len) ? -1 : (sd[k] ? 3 - cc[q] : cc[q]);
+                    }
+                    used++;
+                    for (int j = -FLANK_WIDTH; j + 1 < W + FLANK_WIDTH; j++) {
+                        int x = b[j + FLANK_WIDTH], y = b[j + 1 + FLANK_WIDTH];
+                        if (x < 0 || y < 0) continue;
+                        int in = (j >= 0 && j < W && qp.fraction[x][j] != 0) + (j + 1 >= 0 && j + 1 < W && qp.fraction[y][j + 1] != 0);
+                        if (-sc[k] - in < w->outside + 0.5)            /* <= outside mismatches elsewhere */
+                            o[(j + FLANK_WIDTH) * 16 + x * 4 + y] += 1;
+                    }
+                }
+            }
+            w->matched[2 * si + f] = used;
+        }
+        free(la);
+        free(qp.name); free(qp.seed); free(qp.information_content); free(qp.position_score); free(qp.original_position);
+        free(qp.total_counts_for_column); for (int i = 0; i < 5; i++) free(qp.fraction[i]); free(qp.fraction);
+    }
+out:
+    free(m.position); free(m.score); free(st); free(sc); free(sd);
+    return NULL;
+}
+
+int tss_motif_adm_counts(void *h, const char *seeds_blob, int nseeds, int one_per_read, int nthreads,
+                         double *out, int *width, long *matched, int outside)
+{
+    MotifData *d = h;
+    if (!d || nseeds < 1 || nthreads < 1 || outside < 0 || outside > 2) return -2;
+    const char **seeds = malloc(sizeof(char *) * nseeds);
+    AWork *aw = calloc(nthreads, sizeof(AWork)); pthread_t *th = malloc(sizeof(pthread_t) * nthreads);
+    if (!seeds || !aw || !th) { free(seeds); free(aw); free(th); return -1; }
+    for (int i = 0; i < nseeds; i++) {
+        seeds[i] = seeds_blob; seeds_blob += strlen(seeds_blob) + 1;
+        if (strlen(seeds[i]) > 20) { free(seeds); free(aw); free(th); return -2; }
+    }
+    atomic_int next; atomic_store(&next, 0);
+    for (int t = 0; t < nthreads; t++) aw[t] = (AWork){ d, seeds, nseeds, one_per_read, &next, out, width, matched, 0, outside };
+    int started = start_threads(th, nthreads, adm_worker, aw, sizeof(AWork));
+    if (started == 0) adm_worker(&aw[0]);
+    for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
+    int rc = 0;
+    for (int t = 0; t < nthreads; t++) if (aw[t].err) rc = -1;
+    free(seeds); free(aw); free(th);
+    return rc;
+}
+
+/* ADDED: lambda and size factor of the loaded data (as tss_motif_counts reports them) */
+void tss_motif_lambda(void *h, double lambda_in, double *out) { mm_lambda(h, lambda_in, &out[0], &out[1]); }

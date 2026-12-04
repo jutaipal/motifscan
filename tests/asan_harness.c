@@ -47,13 +47,14 @@ int main(int argc, char **argv) {
     {
         const char *sd = "CACGTG\0ACGnnnnCG\0TGCGCA\0AAAAAAAA\0";
         long b4[4] = {100, 200, 50, 10}, s4[4] = {500, 400, 300, 20};
-        for (int cond = 0; cond < 2; cond++) {
+        tss_ext_set_shard_lambda(1.1);
+        for (int cond = 0; cond < 3; cond++) {               /* 2: shard mode, all extensions recorded */
             void *eh = tss_ext_new(sd, 4, b4, s4, 3);
             long ec[5];
-            rc = tss_ext_count(eh, 1, argv[3], cond, 3, ec, NULL, -1, NULL, NULL, NULL, NULL, 0);
+            rc = tss_ext_count(eh, 1, argv[3], cond & 1, 3, ec, NULL, -1, NULL, NULL, NULL, NULL, 0);
             rc |= tss_ext_count(eh, 0, argv[4], 0, 2, ec, NULL, -1, NULL, NULL, NULL, NULL, 0);
             void *eo; size_t en;
-            rc |= tss_ext_collect(eh, 5, 0.35, cond, cond, 4.0, 20.0, &eo, &en);
+            rc |= tss_ext_collect(eh, cond == 2 ? 0 : 5, 0.35, cond & 1, cond, 4.0, 20.0, &eo, &en);
             printf("extend cond=%d rc=%d records=%zu\n", cond, rc, en);
             tss_free(eo); tss_ext_free(eh);
         }
@@ -68,6 +69,16 @@ int main(int argc, char **argv) {
             for (int mm = 0; mm < 3; mm++) {
                 rc = tss_motif_counts(mh, seeds, 5, mm, 0.0, 3, mo2, wd, mt, lsf, 0);   /* dinuc off */
                 printf("motif mode=%d mm=%d rc=%d matched=%ld lambda=%.3f\n", mode, mm, rc, mt[1], lsf[0]);
+            }
+            if (mode) {                                        /* ADDED: ADM counts, all sites and one per read */
+                double *ad = calloc(5 * 2 * 39 * 16, sizeof(double));
+                for (int one = 0; one < 2; one++) {
+                    rc = tss_motif_adm_counts(mh, seeds, 4, one, 3, ad, wd, mt, one);
+                    printf("adm one=%d rc=%d sites=%ld\n", one, rc, mt[1]);
+                }
+                rc = tss_motif_adm_counts(mh, "ACGTACGTACGTACGTACGTA\0", 1, 0, 2, ad, wd, mt, 0);   /* > 20: -2 */
+                printf("adm long seed rc=%d\n", rc);
+                free(ad);
             }
             tss_motif_data_free(mh);
         }

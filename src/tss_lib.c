@@ -713,3 +713,4 @@ void tss_set_softmask(int on) { seq_softmask = on ? 1 : 0; }   /* lowercase base
 int tss_get_softmask(void) { return seq_softmask; }
 #include "bgmatch.c"
 #include "bestmatch.c"
+#include "keepfeat.c"   /* ADDED: keep_features (genint -keepfeatures) */

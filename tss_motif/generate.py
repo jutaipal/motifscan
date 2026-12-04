@@ -340,3 +340,196 @@ def compare_sequences(real, generated, model=None, k_values=(1, 2, 3, 4, 5, 6), 
                            "positions": np.histogram(pos, bins=10, range=(0, 1))[0]}
             res["sites"][name] = st
     return res
+
+
+# ---------------------------------------------------------------- keep features (ADDED)
+def read_pfm(path):
+    """4-row matrix file (rows A C G T; tab/space separated; non-numeric tokens such as 'A' or '[' ignored),
+    e.g. genint's background PFM -> 4 x L array"""
+    rows = []
+    for line in open(path):
+        v = []
+        for tok in line.replace("[", " ").replace("]", " ").split():
+            try:
+                v.append(float(tok))
+            except ValueError:
+                pass
+        if v:
+            rows.append(v)
+    if len(rows) != 4 or len({len(r) for r in rows}) != 1:
+        raise ValueError("%s: expected 4 rows of equal length" % path)
+    return np.array(rows)
+
+
+def read_adm(path):
+    """Adjacent dinucleotide model (.adm, MODER2 format; Toivonen et al. 2020): 16 rows 'p ... ADM_DI XY' =
+    P(Y at position j+1 | X at j) for j = 0..k-2, then 4 rows 'p ... ADM_MONO_X' = base frequencies at each of
+    the k positions. -> {"mono": 4 x k, "trans": 16 x (k-1)} (rows of trans: XY = AA AC .. TT)"""
+    di, mono = {}, {}
+    for line in open(path):
+        f = line.split()
+        if len(f) >= 3 and f[-2] == "ADM_DI":
+            di[f[-1]] = [float(x) for x in f[:-2]]
+        elif len(f) >= 2 and f[-1].startswith("ADM_MONO_"):
+            mono[f[-1][-1]] = [float(x) for x in f[:-1]]
+    keys = [a + b for a in "ACGT" for b in "ACGT"]
+    if sorted(di) != sorted(keys) or sorted(mono) != list("ACGT"):
+        raise ValueError("%s: not an .adm file (16 ADM_DI rows and 4 ADM_MONO rows expected)" % path)
+    t = np.array([di[k] for k in keys]); m = np.array([mono[b] for b in "ACGT"])
+    if t.shape[1] != m.shape[1] - 1:
+        raise ValueError("%s: ADM_DI rows need one column fewer than ADM_MONO rows" % path)
+    return {"mono": m, "trans": t}
+
+
+def write_adm(path, adm):
+    """write {"mono": 4 x k, "trans": 16 x (k-1)} as an .adm file (MODER2 format, 3 decimals as MODER2)"""
+    keys = [a + b for a in "ACGT" for b in "ACGT"]
+    with open(path, "w") as f:
+        for i, k in enumerate(keys):
+            f.write("\t".join("%.3f" % x for x in adm["trans"][i]) + "\tADM_DI\t%s\n" % k)
+        for i, b in enumerate("ACGT"):
+            f.write("\t".join("%.3f" % x for x in adm["mono"][i]) + "\tADM_MONO_%s\n" % b)
+
+
+def _kf_lib():
+    import ctypes
+    from . import _lib
+    f = _lib.tss_keep_features
+    if f.argtypes is None:
+        P = ctypes.c_void_p
+        f.argtypes = [P, P, ctypes.c_int, P, P, ctypes.c_int, ctypes.c_double, ctypes.c_int, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_int, P, P, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+                      P, P, P, P, P, P, ctypes.c_long]
+        f.restype = ctypes.c_long
+    return f
+
+
+def keep_features(sequences, motifs, pvalue=3.5, threshold="random", protect_flanks=0, randomize="model",
+                  background=None, order=1, position_specific=False, rescan=True, max_attempts=10000, seed=0,
+                  threads=None):
+    """genint-PWM -keepfeatures, in C: keep every motif match in each read and redraw all other bases.
+
+    sequences   file (FASTA or one per line) or list of str
+    motifs      list of 4 x w count/frequency matrices, autoseed motif dicts ("counts"), or a
+                fit_generative_model model (its motifs)
+    pvalue      -log10 p of a match (genint's 4th argument; 3.5 = p 10^-3.5)
+    threshold   "random" (genint default: probabilistic match, Scaled_probability) or "fixed" (genint -threshold)
+    protect_flanks  also keep this many bases on each side of each match (genint -protect_flanks=N)
+    randomize   how the other bases are redrawn:
+                "model"    from a background model (below)
+                "shuffle"  mononucleotide shuffle of the read's other bases (exact base counts per read)
+                "dinucleotide_shuffle"  dinucleotide shuffle of each stretch of other bases with the kept base on
+                           each side fixed (exact dinucleotide counts per read; a stretch at the read start keeps
+                           its first base)
+    background  for "model": None = estimated from the reads' bases outside matches (Laplace +1), with `order`
+                (0 = base frequencies, 1 = dinucleotide Markov chain) and `position_specific` (all reads of equal
+                length); or a .adm file / read_adm() dict (position-specific, order 1); a PFM file (4 rows, e.g.
+                genint's 80bak.pfm) or 4 x L array (position-specific, order 0; the read length must equal L);
+                4 base frequencies (order 0) or a 4 x 4 dinucleotide count/frequency table (order 1) for all
+                positions. Order 1 is sampled exactly conditional on the kept bases on both sides.
+    rescan      as genint (default on): redraw a read until no window containing a redrawn base matches
+                (fresh thresholds), up to max_attempts (genint -nofilter = rescan=False)
+    Non-ACGT bases are kept and never part of a match. Results depend only on seed (not on threads).
+    Returns dict: sequences (list of str), kept (per read uint8 array: 0 redrawn, 1 kept feature/flank, 2 kept
+    non-ACGT), features (per read list of (motif index, start, strand 0 = +, 1 = -)), attempts, limit_reached
+    (per read), background (the model used, for "model": {"mono", "trans"} or None)."""
+    import os
+    codes = _as_codes(sequences)
+    n = len(codes)
+    if isinstance(motifs, dict) and "probs" in motifs:
+        mats = list(motifs["probs"])
+    else:
+        mats = [np.asarray(m["counts"] if isinstance(m, dict) else m, float) for m in motifs]
+    pw, flat = [], []
+    for m in mats:
+        m = np.asarray(m, float)
+        if m.ndim != 2 or m.shape[0] != 4 or m.shape[1] < 1:
+            raise ValueError("motif must be a 4 x width matrix (rows A C G T)")
+        m = np.maximum(m, 0)
+        tot = m.sum(axis=0)
+        if (tot <= 0).any():
+            raise ValueError("motif has an all-zero column")
+        flat.append((m / tot).ravel()); pw.append(m.shape[1])
+    if threshold not in ("random", "fixed"):
+        raise ValueError('threshold must be "random" or "fixed"')
+    modes = {"model": 0, "shuffle": 1, "dinucleotide_shuffle": 2}
+    if randomize not in modes:
+        raise ValueError('randomize must be "model", "shuffle" or "dinucleotide_shuffle"')
+    mode = modes[randomize]
+    lengths = np.array([len(c) for c in codes], np.int64)
+    est, Lm, ordr = 0, 0, int(order)
+    mono = trans = None
+    if mode == 0:
+        bg = background
+        if isinstance(bg, (str, bytes, os.PathLike)):
+            bg = read_adm(bg) if str(bg).endswith(".adm") else read_pfm(bg)
+        if bg is None:
+            est = 1
+            if ordr not in (0, 1):
+                raise ValueError("order must be 0 or 1")
+            if position_specific:
+                if len(set(lengths.tolist())) != 1:
+                    raise ValueError("position_specific needs reads of equal length")
+                Lm = int(lengths[0])
+                if ordr == 1 and Lm < 2:
+                    raise ValueError("position-specific order 1 needs reads of length >= 2")
+            mono = np.zeros(4 * max(Lm, 1)); trans = np.zeros(16 * max(Lm - 1, 1))
+        elif isinstance(bg, dict):
+            m, t = np.asarray(bg["mono"], float), np.asarray(bg["trans"], float)
+            if m.shape[0] != 4 or t.shape != (16, m.shape[1] - 1) or m.shape[1] < 2:
+                raise ValueError("ADM: mono 4 x k and trans 16 x (k-1), k >= 2")
+            ordr, Lm, mono, trans = 1, m.shape[1], m.ravel().copy(), t.ravel().copy()
+        else:
+            a = np.asarray(bg, float)
+            if a.shape == (4,):
+                ordr, Lm, mono, trans = 0, 0, a / a.sum(), np.full(16, 0.25)
+            elif a.shape == (4, 4):
+                ordr, Lm = 1, 0
+                mono = a.sum(axis=1) / a.sum()
+                trans = (a / np.maximum(a.sum(axis=1, keepdims=True), 1e-300)).ravel()
+            elif a.ndim == 2 and a.shape[0] == 4:
+                ordr, Lm = 0, a.shape[1]
+                mono = (a / np.maximum(a.sum(axis=0), 1e-300)).ravel(); trans = np.full(16, 0.25)
+            else:
+                raise ValueError("background: 4 values, 4 x 4 table, 4 x L matrix, .adm/.pfm file or ADM dict")
+        if Lm and (lengths != Lm).any():
+            raise ValueError("position-specific background of length %d: all reads must have that length" % Lm)
+    if mono is None:
+        mono, trans = np.full(4, 0.25), np.full(16, 0.25)
+    mono = np.ascontiguousarray(mono, float); trans = np.ascontiguousarray(trans, float)
+    off = np.zeros(n + 1, np.int64); off[1:] = np.cumsum(lengths)
+    seq = np.ascontiguousarray(np.concatenate(codes) if n else np.zeros(0, np.uint8), np.uint8)
+    seq = np.minimum(seq, 4).astype(np.uint8)
+    pwm = np.ascontiguousarray(np.concatenate(flat) if flat else np.zeros(1), float)
+    pwa = np.ascontiguousarray(pw if pw else [1], np.int32)
+    out = np.zeros(max(len(seq), 1), np.uint8); mask = np.zeros(max(len(seq), 1), np.uint8)
+    att = np.zeros(max(n, 1), np.int32); lim = np.zeros(max(n, 1), np.uint8); nfe = np.zeros(max(n, 1), np.int32)
+    nthreads = threads or os.cpu_count() or 1
+    f = _kf_lib()
+    cap = max(1024, 4 * n)
+    while True:
+        feat = np.zeros(4 * cap, np.int32)
+        P = lambda a: a.ctypes.data
+        rc = f(P(seq), P(off), n, P(pwm), P(pwa), len(pw), 10.0 ** (-float(pvalue)), int(threshold == "fixed"),
+               int(protect_flanks), mode, ordr, Lm, P(mono), P(trans), est, int(bool(rescan)), int(max_attempts),
+               int(seed) & 0xFFFFFFFFFFFFFFFF, int(nthreads), P(out), P(mask), P(att), P(lim), P(nfe), P(feat), cap)
+        if rc < 0:
+            raise RuntimeError("tss_keep_features failed (%d)" % rc)
+        if rc <= cap:
+            break
+        cap = int(rc)                                  # rerun with room for all features (same seed: same result)
+    feat = feat[:4 * rc].reshape(-1, 4)
+    feats = [[] for _ in range(n)]
+    for r, m, st, sd in feat:
+        feats[r].append((int(m), int(st), int(sd)))
+    oc = [out[off[i]:off[i + 1]].copy() for i in range(n)]
+    used = None
+    if mode == 0:
+        if ordr == 1:
+            T = max(Lm - 1, 1)
+            used = {"mono": mono.reshape(4, -1), "trans": trans.reshape(16, T)}
+        else:
+            used = {"mono": mono.reshape(4, -1), "trans": None}
+    return {"sequences": decode(oc), "kept": [mask[off[i]:off[i + 1]].copy() for i in range(n)], "features": feats,
+            "attempts": att[:n].copy(), "limit_reached": lim[:n].astype(bool), "background": used}

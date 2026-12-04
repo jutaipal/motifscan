@@ -14,7 +14,7 @@ from numpy.ctypeslib import ndpointer
 
 __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
            "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
-           "generate_sequences", "compare_sequences", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
+           "generate_sequences", "compare_sequences", "keep_features", "adm_from_counts", "adm_svg", "write_results", "read_adm", "write_adm", "read_pfm", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE",
            "attribution_motifs", "attribution_regions", "load_attributions"]
@@ -80,6 +80,8 @@ _lib.tss_ext_count.argtypes = [_vp, ctypes.c_int, _cp, ctypes.c_int, ctypes.c_in
 _lib.tss_ext_set_seed_counts.argtypes = [_vp, _long, _long]
 _lib.tss_ext_occurrences.argtypes = [_vp, _long, _long]
 _lib.tss_ext_collect.restype = ctypes.c_int
+_lib.tss_ext_set_shard_lambda.argtypes = [ctypes.c_double]
+_lib.tss_ext_set_shard_lambda.restype = None
 _lib.tss_ext_collect.argtypes = [_vp, ctypes.c_long, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_double,
                                  ctypes.c_double, ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
 
@@ -92,6 +94,11 @@ _lib.tss_motif_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_i
                                   ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
                                   ndpointer(np.float64, flags="C"), ctypes.c_int]
 _lib.tss_motif_dinuc_table.argtypes = [_vp, ndpointer(np.float64, flags="C")]
+_lib.tss_motif_adm_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,   # ADDED
+                                      ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
+                                      ctypes.c_int]
+_lib.tss_motif_lambda.argtypes = [_vp, ctypes.c_double, ndpointer(np.float64, flags="C")]
+_lib.tss_motif_lambda.restype = None
 _lib.tss_motif_set_dinuc.argtypes = [_vp, ctypes.c_void_p, ctypes.c_double]
 
 _c = np.zeros(4, np.int32)
@@ -737,7 +744,7 @@ def _parse_seed(s):
 def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100, length_cutoff=0.35,
                  conditional=True, z=4.0, prior=20.0, robust=False, signal_regions=None, background_regions=None,
                  exclude=None, background_exclude=None, pad=0, summit=None, non_acgt="split", threads=None,
-                 max_memory_gb=8.0):
+                 max_memory_gb=8.0, shard_lambda=1.0):
     """Extend seeds by up to max_extension bases (flanks and gap filling), as seedextender.
 
     seeds           find_seeds() result, or a list of seed k-mers (ACGT, optional internal block of n)
@@ -750,6 +757,8 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
                     from the shorter k-mer (incremental excess >= z x noise; background frequencies shrunk towards
                     0.25 per base with `prior` pseudo-observations). Stops extension along repeat consensus.
                     False: seedextender's original rule (signal counts only).
+                    "shard": one-pass local max of score = smoothed excess (signal - shard_lambda x background)
+                    - seed excess / 4^added bases; best = the local max with the highest (unsmoothed) score.
     robust          seedextender's robust option (competitor counts + sqrt(count)); not used when conditional
     region options, non_acgt, threads   as find_seeds (k-mers containing N are never counted)
 
@@ -806,8 +815,10 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
         if not have_counts:
             _lib.tss_ext_set_seed_counts(h, ob, os_)
         op, on = _vp(), _sz()
+        shard = isinstance(conditional, str) and conditional == "shard"
+        _lib.tss_ext_set_shard_lambda(float(shard_lambda))
         rc = _lib.tss_ext_collect(h, int(count_threshold), float(length_cutoff), int(bool(robust)),
-                                  int(bool(conditional)), float(z), float(prior), ctypes.byref(op), ctypes.byref(on))
+                                  2 if shard else int(bool(conditional)), float(z), float(prior), ctypes.byref(op), ctypes.byref(on))
         if rc != 0:
             raise MemoryError("out of memory collecting extensions")
         rec = _take_array(op, on.value * _EXT_REC.itemsize, _EXT_REC)
@@ -825,7 +836,13 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
         idx = np.flatnonzero((rec["seed"] == i) & (rec["localmax"] == 1))
         if len(idx) == 0:
             continue
-        j = idx[np.argmax(rec["signal"][idx])]                     # autoseed: highest signal among local maxima
+        if shard:                                                  # shard: highest score among local maxima
+            e0 = os_[i] - shard_lambda * ob[i]
+            sc = rec["signal"][idx] - shard_lambda * rec["background"][idx] - e0 * 0.25 ** rec["added_length"][idx]
+            sc[rec["no_change"][idx] == 1] = 0.0
+            j = idx[np.argmax(sc)]
+        else:
+            j = idx[np.argmax(rec["signal"][idx])]                 # autoseed: highest signal among local maxima
         best["seed"].append(sname); best["kmer"].append(ext["kmer"][j])
         best["background"].append(int(rec["background"][j])); best["signal"].append(int(rec["signal"][j]))
         best["no_change"].append(bool(rec["no_change"][j]))
@@ -850,9 +867,10 @@ def get_soft_mask():
 
 
 from .similarity import motif_similarity                                    # noqa: E402
-from .autoseed import MotifSource, build_motifs, autoseed, predict_tf, svg_logo, merged_svg   # noqa: E402
+from .autoseed import (MotifSource, build_motifs, autoseed, predict_tf, svg_logo, merged_svg,  # noqa: E402
+                       adm_from_counts, adm_svg, write_results)
 from .generate import (fit_generative_model, generate_sequences, compare_sequences, read_sequences,  # noqa: E402
-                       markov_fit)
+                       markov_fit, keep_features, read_adm, write_adm, read_pfm)
 from .background import gc_matched_background                               # noqa: E402
 from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_svg   # noqa: E402
 from .attribution import attribution_motifs, attribution_regions, load_attributions   # noqa: E402

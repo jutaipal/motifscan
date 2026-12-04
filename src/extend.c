@@ -37,6 +37,11 @@ static double se_cond_prior = 20.0;          /* background pseudo-observations a
 static long se_cond_k1_sig, se_cond_k1_bg;      /* raw counts of the k-mer being tested in se_Mergedkmer_Localmax */
 static double se_cond_scale = 1.0;           /* signal / background seed occurrences */
 static long *se_seed_occ[2];                 /* seed occurrences per file (both strands) */
+/* ADDED: shard mode (se_cond_mode 2), subtraction only: score = smoothed excess (smooth 2, signal - lambda x
+   background) - E0 / 4^added (sphere share of the seed excess E0); the seed itself scores 0; local max = no
+   neighbour (Hamming 1, shorter, longer, containing the seed) with a higher score */
+static double se_shard_lambda = 1.0, se_shard_E0 = 0.0, se_shard_k1 = 0.0;
+void tss_ext_set_shard_lambda(double lam) { se_shard_lambda = lam; }
 
 static int se_cond_supported(long sL, long bL, long sS, long bS, int nadd)
 {
@@ -779,6 +784,13 @@ long int se_smooth_kmer_counts(long int *******results,
     return (original_count + neighbor_average) / 2;
 }
 
+static double se_shard_score(long int *******results, SE_SingleAndTripleGapKmer *g)   /* ADDED */
+{
+    if (g->added_length == 0) return 0.0;
+    double s = se_smooth_kmer_counts(results, g, 1, 2), b = se_smooth_kmer_counts(results, g, 0, 2);
+    return s - se_shard_lambda * b - se_shard_E0 * pow(0.25, g->added_length);
+}
+
 // inline function to check if another kmer count is higher than current kmer
 static inline int se_check_kmer(
     long int *******results,
@@ -817,6 +829,7 @@ static inline int se_check_kmer(
     short int map_index = se_Align_to_identify_triplegapkmer(orig_kmer, &full_kmer);
     if (map_index == 0) return 0;
     
+    if (se_cond_mode == 2) return se_shard_score(results, orig_kmer) > se_shard_k1;   /* ADDED: shard mode */
     if (se_cond_mode) {   /* ADDED */
         long s2 = se_smooth_kmer_counts(results, orig_kmer, 1, 0), b2 = se_smooth_kmer_counts(results, orig_kmer, 0, 0);
         if (current_kmer_length == original_kmer_length)         /* same length: larger excess over background wins */
@@ -906,6 +919,7 @@ short int se_Mergedkmer_Localmax(long int *******results, SE_SingleAndTripleGapK
         se_cond_k1_sig = se_smooth_kmer_counts(results, gap_iter, 1, 0);
         se_cond_k1_bg = se_smooth_kmer_counts(results, gap_iter, 0, 0);
     }
+    if (se_cond_mode == 2) se_shard_k1 = se_shard_score(results, gap_iter);   /* ADDED: shard mode */
     // Calculate initial kmer1_incidence
     long int kmer1_incidence;
     if (background_subtraction) {
@@ -1987,7 +2001,7 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
     size_t n = 0, cap = 4096;
     ExtRec *recs = malloc(sizeof(ExtRec) * cap);
     if (!se_out || !recs) { if (se_out) fclose(se_out); free(mbuf); free(recs); return -1; }
-    se_cond_mode = conditional ? 1 : 0; se_cond_z = z; se_cond_prior = prior;
+    se_cond_mode = conditional == 2 ? 2 : (conditional ? 1 : 0); se_cond_z = z;   /* CHANGED: 2 = shard mode */ se_cond_prior = prior;
     se_seed_occ[0] = h->occ[0]; se_seed_occ[1] = h->occ[1];
     long int *******counts = h->counts;
     short int background_subtraction = 0, scale_factor = 1;          /* as seedextender main() */
@@ -2000,6 +2014,7 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
         short int by1_extended_kmer_has_higher_counts = 0;
         long S = h->occ[1][l], B = h->occ[0][l];
         se_cond_scale = B > 0 ? (double)S / (double)B : 1.0;
+        se_shard_E0 = S - se_shard_lambda * B;                         /* ADDED: shard mode seed excess */
         do {
             long int total_number_of_kmers = 1 << (2 * gap_iter.added_length);
             for (long int kmer = 0; kmer < total_number_of_kmers; kmer++) {
@@ -2031,6 +2046,9 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
                     if (se_cond_mode)
                         higher_than_original = signal_count > S * pow(length_diff_cutoff, gap_iter.added_length)
                                                && se_cond_supported(signal_count, background_count, S, B, gap_iter.added_length);
+                    if (se_cond_mode == 2)   /* ADDED: beats the seed beyond noise: score > z x sd (Poisson, raw counts) */
+                        higher_than_original = se_shard_score(counts, &gap_iter) >
+                            se_cond_z * sqrt(signal_count + se_shard_lambda * se_shard_lambda * background_count + 1.0);
                     if (higher_than_original) {
                         r->high = 1;
                         if (gap_iter.added_length == 1) by1_extended_kmer_has_higher_counts = 1;

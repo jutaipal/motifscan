@@ -198,4 +198,10 @@ for side in ("positive", "negative"):
               "NO MATCH" if m["best_match"]["no_match"] else m["best_match"]["best"][:30]))
 print("   %.1f s; with real data: x, s = tm.load_attributions('shap.h5'); tm.attribution_motifs(x, s, ...)"
       % (time.time() - t0))
+
+# ---------------------------------------------------------------------------- 9. keep features, randomize the rest
+print("\n9. keep_features: keep motif matches, redraw the other bases (genint -keepfeatures)")
+K = tm.keep_features(seqs, [r["positive"]["motifs"][0]["counts"]], threshold="fixed", randomize="dinucleotide_shuffle")
+print("   %d of %d reads with a kept match; read 1 before / after:\n   %s\n   %s" % (
+      sum(1 for f in K["features"] if f), len(seqs), seqs[0][:60], K["sequences"][0][:60]))
 print("\nAll examples ran.")

@@ -18,6 +18,8 @@ including their remaining bugs; it exists for the tests. (localmax-motif < v0.21
 import ctypes
 import os
 import re
+import math
+
 import numpy as np
 
 from . import _lib, _prepare_regions, _threads, _region_summary, _ERR, find_seeds, extend_seeds
@@ -130,6 +132,78 @@ class MotifSource:
                         "matched_signal": int(matched[2 * i + 1]), "matched_background": int(matched[2 * i]),
                         "lambda": lam if (background_correction or self.legacy) else 0.0, "sizefactor": sf})
         return res
+
+    def adm_counts(self, seeds, one_per_read=False, threads=None, outside=0):
+        """ADDED: adjacent dinucleotide counts for ADMs (spacek40 -dinuc): sites within 2 mismatches of each seed;
+        the dinucleotide at seed positions j, j+1 is counted from sites with no mismatch outside that pair.
+        one_per_read=True: as spacek, only reads with exactly one such site (both strands; a palindromic site
+        once); False: every site on both strands (as the PWM counts). outside: mismatches allowed outside the
+        pair (0 = multinomial 2, as spacek; 1 = sites within 3 mismatches, at most 1 outside the pair). -> list of dicts: seed, signal and
+        background ((width - 1) x 16 counts of the seed's adjacent pairs, columns AA AC .. TT), signal_wide,
+        background_wide ((width + 9) pairs: also into 5 flanking bases each side, which never count as
+        mismatches), matched_signal, matched_background, lambda, sizefactor (of the data, as build)."""
+        if not self._h:
+            raise ValueError("MotifSource is closed")
+        seeds = [seeds] if isinstance(seeds, str) else list(seeds)
+        for s in seeds:
+            if not s or len(s) > MAX_SEED or any(c not in _IUPAC_OK for c in s):
+                raise ValueError("seed must be 1..%d IUPAC characters: %r" % (MAX_SEED, s))
+        if not seeds:
+            return []
+        n = len(seeds)
+        out = np.zeros((n, 2, 39, 16)); width = np.zeros(n, np.int32); matched = np.zeros(2 * n, np.dtype("l"))
+        rc = _lib.tss_motif_adm_counts(self._h, b"".join(s.encode() + b"\0" for s in seeds), n, int(bool(one_per_read)),
+                                       _threads(threads), out, width, matched, int(outside))
+        if rc != 0:
+            raise RuntimeError("ADM counting failed: %s" % _ERR.get(rc, rc))
+        ls = np.zeros(2)
+        _lib.tss_motif_lambda(self._h, 0.0, ls)
+        res = []
+        for i, s in enumerate(seeds):
+            W = int(width[i])
+            res.append({"seed": s, "signal": out[i, 1, 5:5 + W - 1].copy(), "background": out[i, 0, 5:5 + W - 1].copy(),
+                        "signal_wide": out[i, 1, :W + 9].copy(), "background_wide": out[i, 0, :W + 9].copy(),
+                        "matched_signal": int(matched[2 * i + 1]), "matched_background": int(matched[2 * i]),
+                        "lambda": float(ls[0]), "sizefactor": float(ls[1])})
+        return res
+
+
+def adm_from_counts(signal, background=None, lambda_=None):
+    """ADDED: ADM from adjacent dinucleotide counts ((width - 1) x 16, as MotifSource.adm_counts) as spacek40:
+    background is None: Generate_ADM (P(next | previous) per pair, base frequencies from the dinucleotide
+    counts; the last position from the last pair's second bases); else Generate_background_corrected_ADM: per
+    pair, signal scaled to the background's total (size factor = background / signal dinucleotides of that pair)
+    minus lambda_ x background, negatives set to 0, then normalized. -> {"mono": 4 x width, "trans": 16 x
+    (width - 1)} (rows of trans AA AC .. TT; read_adm / write_adm format)."""
+    S = np.asarray(signal, float)
+    P = S.shape[0]
+    mono = np.zeros((4, P + 1)); trans = np.zeros((16, P))
+    if background is not None and lambda_ is None:
+        raise ValueError("lambda_ is needed with background")
+    B = None if background is None else np.asarray(background, float)
+    sf = np.ones(P)
+    for j in range(P):
+        if B is None:
+            c = S[j].reshape(4, 4)
+        else:
+            ts = S[j].sum()
+            sf[j] = B[j].sum() / ts if ts > 0 else 0.0
+            c = np.maximum(S[j].reshape(4, 4) * sf[j] - lambda_ * B[j].reshape(4, 4), 0.0)
+        rs = c.sum(axis=1)
+        trans[:, j] = np.where(rs[:, None] > 0, c / np.where(rs[:, None] > 0, rs[:, None], 1), 0.0).ravel()
+        if B is None:
+            mono[:, j] = rs / rs.sum() if rs.sum() > 0 else 0.0
+        else:
+            ms = np.maximum(S[j].reshape(4, 4).sum(axis=1) * sf[j] - lambda_ * B[j].reshape(4, 4).sum(axis=1), 0.0)
+            mono[:, j] = ms / ms.sum() if ms.sum() > 0 else 0.0
+    j = P - 1                                              # last position: second bases of the last pair
+    if B is None:
+        cs = S[j].reshape(4, 4).sum(axis=0)
+        mono[:, P] = cs / S[j].sum() if S[j].sum() > 0 else 0.0
+    else:
+        ms = np.maximum(S[j].reshape(4, 4).sum(axis=0) * sf[j] - lambda_ * B[j].reshape(4, 4).sum(axis=0), 0.0)
+        mono[:, P] = ms / ms.sum() if ms.sum() > 0 else 0.0
+    return {"mono": mono, "trans": trans}
 
 
 def _genomic(**reg):
@@ -632,21 +706,402 @@ def _trim(row, seed_length):
     return row[start_trim:-end_trim] if end_trim > 0 else row[start_trim:]
 
 
+
+# ---------------------------------------------------------------- jump rescue (ADDED)
+_IUP = {"A": "A", "C": "C", "G": "G", "T": "T", "R": "AG", "Y": "CT", "S": "CG", "W": "AT", "K": "GT", "M": "AC",
+        "B": "CGT", "D": "AGT", "H": "ACT", "V": "ACG", "N": "ACGT"}
+
+
+def _align_offset(cur, new):
+    """offset o of seed cur within seed new (new[i + o] ~ cur[i]) with no incompatible position in the overlap and
+    the most specific (1-2 base) positions shared; None if no compatible overlap of >= 3 specific positions"""
+    cur, new = cur.upper(), new.upper()
+    best, bo = 2, None
+    for o in range(-len(cur) + 1, len(new)):
+        pr = [(cur[i], new[i + o]) for i in range(len(cur)) if 0 <= i + o < len(new)]
+        if any(not set(_IUP.get(a, "ACGT")) & set(_IUP.get(b, "ACGT")) for a, b in pr):
+            continue
+        s = sum(len(_IUP.get(a, "ACGT")) <= 2 and len(_IUP.get(b, "ACGT")) <= 2 for a, b in pr)
+        if s > best:
+            best, bo = s, o
+    return bo
+
+
+def _seed_contained(a, b):
+    """seed a lies within seed b (either strand), all positions compatible, >= 6 identical single bases"""
+    comp = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
+    a, b = a.upper(), b.upper()
+    if len(a) > len(b):
+        return False
+    for s in (a, a.translate(comp)[::-1]):
+        for o in range(len(b) - len(s) + 1):
+            pr = list(zip(s, b[o:o + len(s)]))
+            if all(set(_IUP.get(x, "ACGT")) & set(_IUP.get(y, "ACGT")) for x, y in pr) and \
+                    sum(x in "ACGT" and x == y for x, y in pr) >= 6:
+                return True
+    return False
+
+
+def _leash_ok(seed0, new, k):
+    """leash: the original seed lies within the new seed (either strand) with at most k of its single-base
+    positions changed (a different or degenerate letter, or outside the new seed); N / IUPAC positions of the
+    original are free"""
+    if k is None or not new:
+        return True
+    comp = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
+    a, b = seed0.upper(), new.upper()
+    best = None
+    for s in (a, a.translate(comp)[::-1]):
+        for o in range(-len(s) + 1, len(b)):
+            ch = 0
+            for i, x in enumerate(s):
+                if x not in "ACGT":
+                    continue
+                j = i + o
+                if not (0 <= j < len(b)) or b[j] != x:
+                    ch += 1
+            best = ch if best is None else min(best, ch)
+    return best is not None and best <= k
+
+
+def _restrict(current, new, mode):
+    """ADDED refine_loop: "full" = new as is; "single" = the seed is kept (one build). Empty stays empty."""
+    if mode == "full" or not new:
+        return new
+    return current
+
+
+def _rescue_jump(seed0, cons_of, counts_of, excess, is_similar, enriched, length_cutoff, max_iterations,
+                 accepted_seeds=()):
+    """a seed distinct at the start whose refinement ended similar to an accepted motif (a jump to another,
+    often more common motif): refine again from the start; when a step makes the motif similar to an accepted
+    one, the step's extension (left and / or right of the current seed) is forbidden and the step redone from
+    the current seed (consensus cut back on the forbidden side); stops at the current seed when nothing is left
+    to forbid. -> (seed, info) if the result is distinct and passes the enrichment tests, else None"""
+    if is_similar(counts_of(seed0)) or any(_seed_contained(seed0, s) for s in accepted_seeds):
+        return None                                          # a duplicate from the start, not a jump
+    cur, fl, fr, path, steps = seed0, False, False, [seed0], 0
+    while steps <= max_iterations:
+        steps += 1
+        new = cons_of(cur)
+        if not new:
+            break
+        o = _align_offset(cur, new)
+        if o is None:
+            break
+        if fl and o > 0:
+            new, o = new[o:], 0
+        if fr and len(new) - o > len(cur):
+            new = new[:o + len(cur)]
+        new = new.strip("N")
+        if not new or new == cur or new in path:
+            break
+        if excess(new) < excess(cur) * float(length_cutoff) ** ((_iupac_ic(new) - _iupac_ic(cur)) / 2):
+            break
+        if is_similar(counts_of(new)):
+            o = _align_offset(cur, new)
+            el, er = (o or 0) > 0, o is not None and len(new) - o > len(cur)
+            if (not el or fl) and (not er or fr):
+                break                                    # nothing left to forbid: stop at the current seed
+            fl, fr = fl or el, fr or er
+            continue
+        path.append(new)
+        cur = new
+    if is_similar(counts_of(cur)) or not enriched(cur):
+        return None
+    return cur, {"path": path, "forbidden": ("left" if fl else "") + ("+" if fl and fr else "") + ("right" if fr else "")}
+
+
+# ---------------------------------------------------------------- ADM track (ADDED)
+def _adm_tables(c):
+    """corrected 4 x 4 tables in signal-site units per adjacent pair: S - k B, k = lambda x signal / background
+    dinucleotides of the pair (= spacek's (S x sf - lambda B) / sf), negatives 0; and k per pair"""
+    S, B, lam = np.asarray(c["signal"], float), np.asarray(c["background"], float), c["lambda"]
+    k = np.array([lam * S[j].sum() / B[j].sum() if B[j].sum() > 0 else 0.0 for j in range(len(S))])
+    return np.maximum(S - k[:, None] * B, 0.0).reshape(-1, 4, 4), k
+
+
+def _adm_columns(c):
+    """the ADM's per-column counts in build()'s layout, for the PWM track's consensus rule: column k = first
+    bases of pair k (last column: second bases of the last pair) over the site and 5 flank bases each side;
+    counts = signal x size factor - lambda x background (negatives 0), size factor and lambda of the data, plus a
+    leading unused column (as build's counts, which _expectation_matrix drops)"""
+    S, B = np.asarray(c["signal_wide"], float), np.asarray(c["background_wide"], float)
+    if len(S) == 0:
+        return None
+    def cols(X):
+        T = X.reshape(-1, 4, 4)
+        m = np.concatenate([T.sum(axis=2), T[-1:].sum(axis=1)], axis=0).T          # 4 x (pairs + 1)
+        return np.concatenate([np.zeros((4, 1)), m], axis=1)
+    sig, bg = cols(S), cols(B)
+    return {"counts": np.maximum(sig * c["sizefactor"] - c["lambda"] * bg, 0.0), "signal_counts": sig,
+            "background_counts": bg, "sizefactor": c["sizefactor"], "lambda": c["lambda"]}
+
+
+def _adm_test(c, sims, alpha, rng):
+    """per adjacent pair: G of the corrected table vs independence (product of its margins = the PWM), p from a
+    parametric bootstrap of signal (independent motif part + scaled background) and background counts"""
+    S, B = np.asarray(c["signal"], float), np.asarray(c["background"], float)
+    C, k = _adm_tables(c)
+    P = len(C)
+    out = []
+    for j in range(P):
+        Cj, n = C[j], C[j].sum()
+        rec = {"pair": j, "G": 0.0, "p": 1.0, "cells": []}
+        if n <= 0:
+            out.append(rec); continue
+        E = np.outer(Cj.sum(axis=1), Cj.sum(axis=0)) / n
+
+        def g(T):
+            tot = T.sum(axis=(-2, -1), keepdims=True)
+            Ex = T.sum(axis=-1, keepdims=True) * T.sum(axis=-2, keepdims=True) / np.where(tot > 0, tot, 1)
+            return 2 * np.sum(np.where(T > 0, T * np.log(np.where(T > 0, T, 1) / np.where(Ex > 0, Ex, 1)), 0.0),
+                              axis=(-2, -1))
+        G = float(g(Cj))
+        Sn, Bn = int(round(S[j].sum())), int(round(B[j].sum()))
+        p0 = E.ravel() + k[j] * B[j]
+        p0 = p0 / p0.sum() if p0.sum() > 0 else np.full(16, 1 / 16)
+        pb = B[j] / B[j].sum() if B[j].sum() > 0 else np.full(16, 1 / 16)
+        Ss = rng.multinomial(Sn, p0, size=sims).astype(float)
+        Bs = rng.multinomial(Bn, pb, size=sims).astype(float) if Bn > 0 else np.zeros((sims, 16))
+        Gs = g(np.maximum(Ss - k[j] * Bs, 0.0).reshape(sims, 4, 4))
+        var = S[j].reshape(4, 4) + k[j] ** 2 * B[j].reshape(4, 4)
+        resid = (Cj - E) / np.sqrt(np.maximum(var, 1.0))
+        chi = (Cj - E) ** 2 / np.where(E > 0, E, 1)
+        order = np.argsort(-chi.ravel())
+        ex = int(np.sum(Gs >= G))
+        if ex >= 5:
+            pv = (1 + ex) / (sims + 1)
+        else:                       # beyond the draws: null G as a scaled chi-square fitted to the draws
+            mu, vr = float(Gs.mean()), float(Gs.var())
+            if mu > 0 and vr > 0:
+                nu, sc = 2 * mu * mu / vr, vr / (2 * mu)
+                zz = ((G / sc / nu) ** (1 / 3) - (1 - 2 / (9 * nu))) / np.sqrt(2 / (9 * nu))   # Wilson-Hilferty
+                pv = 0.5 * math.erfc(zz / np.sqrt(2))
+            else:
+                pv = 0.0 if G > mu else 1.0
+        rec.update(G=G, p=float(pv), n=float(n),
+                   top2_share=float(chi.ravel()[order[:2]].sum() / chi.sum()) if chi.sum() > 0 else 0.0,
+                   cells=[("ACGT"[i // 4] + "ACGT"[i % 4], float(Cj.ravel()[i]), float(E.ravel()[i]),
+                           float(resid.ravel()[i])) for i in order[:3]])
+        out.append(rec)
+    dep = [r for r in out if r["p"] < alpha / max(P, 1) and r["cells"] and max(abs(x[3]) for x in r["cells"]) >= 4]
+    focused = [r for r in dep if r.get("top2_share", 0) >= 0.5]
+    better = 1 <= len(dep) <= max(1, P // 3) and len(focused) == len(dep)
+    if not dep:
+        note = "no pair differs from the PWM beyond sampling error"
+    elif better:
+        note = "; ".join("positions %d-%d: %s" % (r["pair"] + 1, r["pair"] + 2,
+                                                  ", ".join("%s %+.1f sd" % (x[0], x[3]) for x in r["cells"][:2]))
+                         for r in dep)
+    else:
+        note = "%d of %d pairs differ%s: taken as noise / background" % (
+            len(dep), P, "" if len(focused) == len(dep) else " (not at specific dinucleotides)")
+    return out, better, note
+
+
+def adm_svg(adm_motifs):
+    """report of ADMs: per motif the base-frequency logo and, per adjacent pair, a 4 x 4 grid of log2(observed /
+    expected under independence) (red above, blue below; outlined: dependent pair), with the test result"""
+    rows, y = [], 10
+    for m in adm_motifs:
+        mono = np.asarray(m["adm"]["mono"], float)
+        logo = svg_logo(mono * 100)
+        body = logo[logo.index("<svg"):]
+        rows.append('<text x="10" y="%d" font-family="Courier" font-size="14">%s  seed %s -> %s  %s</text>' % (
+            y + 14, m["name"], m["original_seed"], m["refined_seed"],
+            ("ADM fits better: " + m["adm_note"]) if m["adm_better"] else m["adm_note"]))
+        rows.append('<g transform="translate(10,%d)">%s</g>' % (y + 22, body))
+        C, _ = _adm_tables(m["adm_counts"])
+        x0 = 10 + 30 * mono.shape[1] + 40
+        for j, Cj in enumerate(C):
+            n = Cj.sum()
+            E = np.outer(Cj.sum(axis=1), Cj.sum(axis=0)) / n if n > 0 else np.ones((4, 4))
+            tj = m["adm_test"][j]
+            dep = tj["p"] < m["adm_alpha"] / max(len(C), 1) and bool(tj["cells"]) and max(abs(x[3]) for x in tj["cells"]) >= 4
+            gx, gy = x0 + j * 52, y + 30
+            for a in range(4):
+                for b in range(4):
+                    r = np.log2((Cj[a, b] + 1) / (E[a, b] + 1))
+                    v = int(min(255, abs(r) * 200))
+                    col = "rgb(255,%d,%d)" % (255 - v, 255 - v) if r > 0 else "rgb(%d,%d,255)" % (255 - v, 255 - v)
+                    rows.append('<rect x="%d" y="%d" width="11" height="11" fill="%s"><title>%s%s obs %.0f exp %.0f</title></rect>'
+                                % (gx + b * 11, gy + a * 11, col, "ACGT"[a], "ACGT"[b], Cj[a, b], E[a, b]))
+            rows.append('<rect x="%d" y="%d" width="44" height="44" fill="none" stroke="%s" stroke-width="%d"/>'
+                        % (gx, gy, "black" if dep else "#bbb", 3 if dep else 1))
+            rows.append('<text x="%d" y="%d" font-family="Courier" font-size="10">%d-%d</text>' % (gx + 8, gy + 56, j + 1, j + 2))
+        y += 140
+    w = 1400
+    return ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d"><rect width="100%%" height="100%%" '
+            'fill="white"/>%s</svg>' % (w, y + 10, "".join(rows)))
+
+
+def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, length_cutoff, max_iterations,
+               motif_z, min_fold, similarity_cutoff, sims, alpha, nth, log, svg, rescue=True, order="fold",
+               leash=None, refine_loop="full"):
+    rng = np.random.default_rng(0)
+    acache = {}
+
+    def admc(seed):
+        s = seed[:MAX_SEED]
+        if s not in acache:
+            acache[s] = src.adm_counts([s], one_per_read=one[0], threads=nth, outside=one[1])[0]
+        return acache[s]
+
+    def acons(seed):                         # consensus exactly as the PWM track, from the ADM's column counts
+        r_ = _adm_columns(admc(seed))
+        if r_ is None:
+            return ""
+        cons = _consensus(_expectation_matrix(r_, g_cut)).strip("N")
+        return cons if len(cons) <= MAX_SEED else ""
+    motifs, rejected, accepted, recs = [], [], [], []
+    for idx, seed0 in enumerate(ext_seeds, start=1):          # refine every seed first (ADDED: as the PWM track)
+        path, fail = [seed0], None
+        if loop == "dedup":
+            fail, new = pwm_end.get(seed0, ("no consensus", ""))
+        else:                                   # the PWM track's loop, on the ADM's column counts
+            current, hist, new, it = seed0, [], "", 0
+            while it <= max_iterations:
+                new = acons(current)
+                if new and not _leash_ok(seed0, new, leash):
+                    new = current
+                new = _restrict(current, new, refine_loop)          # ADDED
+                path.append(new)
+                if it == max_iterations:
+                    fail = "failed to converge"; break
+                if (it > 0 or new) and (not new or excess(new) < excess(current) *
+                                        float(length_cutoff) ** ((_iupac_ic(new) - _iupac_ic(current)) / 2)):
+                    new = current; break
+                if not new:
+                    fail = "empty seed"; break
+                if it > 0 and (new == current or new in hist):
+                    break
+                if it > 0:
+                    hist.append(current)
+                current = new
+                it += 1
+            if not fail and new:
+                run([new])
+                if cache[new[:MAX_SEED]][4] < motif_z:
+                    fail = "not enriched"
+                elif min_fold and cache[new[:MAX_SEED]][5] < min_fold:
+                    fail = "low enrichment"
+        recs.append((idx, seed0, path, fail, new))
+    if order in ("z", "fold"):                                # best refined seed first
+        col = 4 if order == "z" else 5
+
+        def zkey(r_):
+            s_ = r_[4][:MAX_SEED] if r_[4] else ""
+            return -(float(cache[s_][col]) if (s_ and not r_[3] and s_ in cache) else float("-inf"))
+        recs.sort(key=zkey)
+    for idx, seed0, path, fail, new in recs:
+        if fail or not new:
+            rejected.append({"original_seed": seed0, "reason": fail or "no consensus", "iterations": path}); continue
+        c = admc(new)
+        if len(c["signal"]) < 1:
+            rejected.append({"original_seed": seed0, "reason": "seed of one base", "iterations": path}); continue
+        a = adm_from_counts(c["signal"], c["background"], lambda_=c["lambda"])
+        aw = adm_from_counts(c["signal_wide"], c["background_wide"], lambda_=c["lambda"])
+        rl = _adm_columns(c)
+        mcounts = np.array([[float(v) for v in row] for row in (_trim(r_, len(new)) for r_ in _printed(rl["counts"]))])
+        sim = [similarity_as_autoseed(motif_similarity(x, mcounts, gapped=6, only_gapped=True)["gapped"]) for x in accepted]
+        rescued = None
+        if any(v > similarity_cutoff for v in sim) and loop == "refine" and rescue:      # as the PWM track
+            def _cnt(sd):
+                r_ = _adm_columns(admc(sd))
+                return np.array([[float(v) for v in row] for row in (_trim(rr, len(sd)) for rr in _printed(r_["counts"]))])
+
+            def _sim(cn):
+                return any(similarity_as_autoseed(motif_similarity(x, cn, gapped=6, only_gapped=True)["gapped"]) > similarity_cutoff
+                           for x in accepted)
+
+            def _enr(sd):
+                run([sd])
+                return cache[sd[:MAX_SEED]][4] >= motif_z and not (min_fold and cache[sd[:MAX_SEED]][5] < min_fold)
+            rescued = _rescue_jump(seed0, acons, _cnt, excess, _sim, _enr, length_cutoff, max_iterations,
+                                   [m_["refined_seed"] for m_ in motifs])
+            if rescued:
+                new = rescued[0]
+                path = path + ["rescue"] + rescued[1]["path"]
+                c = admc(new)
+                a = adm_from_counts(c["signal"], c["background"], lambda_=c["lambda"])
+                aw = adm_from_counts(c["signal_wide"], c["background_wide"], lambda_=c["lambda"])
+                mcounts = _cnt(new)
+                sim = [0.0]
+        if any(v > similarity_cutoff for v in sim):          # as the PWM track (own list of accepted ADMs)
+            rejected.append({"original_seed": seed0, "reason": "similar", "iterations": path,
+                             "similarity": max(sim)}); continue
+        accepted.append(mcounts)
+        test, better, note = _adm_test(c, int(sims), float(alpha), rng)
+        motifs.append({"name": "refined_adm_%d_for_seed_%s.adm" % (idx, seed0), "index": idx, "original_seed": seed0,
+                       "refined_seed": new, "adm": a, "adm_wide": aw, "column_counts": mcounts, "adm_counts": c, "adm_test": test, "adm_better": better,
+                       "adm_note": note, "adm_alpha": float(alpha), "iterations": path,
+                       "rescued": rescued[1] if rescued else None})
+        log("ADM seed %s -> %s ACCEPTED (%s)" % (seed0, new, note))
+    return {"adm_motifs": motifs, "adm_rejected": rejected,
+            "adm_svg": adm_svg(motifs) if (svg and motifs) else None}
+
+
+def write_results(result, prefix):
+    """ADDED: write an autoseed result: prefix_pwm.svg, prefix_adm.svg, one .pfm per PWM motif and one .adm per
+    ADM motif (names as motif["name"], prefixed), prefix_summary.tsv. Returns the list of files written."""
+    import os as _os
+    files = []
+
+    def w(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+        files.append(path)
+    d = _os.path.dirname(prefix)
+    if d:
+        _os.makedirs(d, exist_ok=True)
+    if result.get("merged_svg"):
+        w(prefix + "_pwm.svg", result["merged_svg"])
+    if result.get("adm_svg"):
+        w(prefix + "_adm.svg", result["adm_svg"])
+    lines = ["type\tname\toriginal_seed\trefined_seed\tbest_match\tsimilarity\tadm_better\tnote"]
+    for m in result.get("motifs", []):
+        w("%s_%s" % (prefix, m["name"]), "".join("\t".join("%.0f" % v for v in row) + "\n" for row in m["counts"]))
+        bm = m.get("best_match") or {}
+        lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t\t" % (m["name"], m["original_seed"], m["refined_seed"],
+                     "NO MATCH" if bm.get("no_match") else bm.get("best", ""),
+                     "%.3f" % bm["score"] if bm.get("score") is not None else ""))
+    from .generate import write_adm
+    for m in result.get("adm_motifs", []):
+        path = "%s_%s" % (prefix, m["name"])
+        write_adm(path, m["adm"]); files.append(path)
+        lines.append("ADM\t%s\t%s\t%s\t\t\t%s\t%s" % (m["name"], m["original_seed"], m["refined_seed"],
+                     m["adm_better"], m["adm_note"]))
+    w(prefix + "_summary.tsv", "\n".join(lines) + "\n")
+    return files
+
+
+
+
 def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold=100,
              length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, existing=None, background_correction=True,
-             conditional=True, z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
+             conditional="shard", z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
              signal_regions=None, background_regions=None, exclude=None, background_exclude=None, pad=0,
              summit=None, threads=None, legacy=False, verbose=False, seed_sort="signal",
              refine="expectation", refine_g=16.27, motif_z=4.0, min_fold=1.2, best_match=True,
-             min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0):
+             min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0,
+             adm=True, adm_loop="refine", adm_one_per_read=False, adm_sims=200, adm_alpha=0.01, adm_outside=0,
+             rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single"):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
     1. find_seeds: local-maximum k-mers (min_k..max_k), top_n by signal count (seed_sort="signal", as
        autoseed) or by excess (seed_sort="excess": signal - scaled background; favours enriched over abundant);
-    2. extend_seeds: each seed extended by up to max_extension bases (the most-signal local maximum);
+    2. extend_seeds: each seed extended by up to max_extension bases (flanks or gap filling);
+       conditional="shard" (default; not with legacy=True): one-pass local maximum on the graph of k-mers that
+       contain the seed, score = smoothed excess (signal - lambda x background, lambda = the seeds' scale) - seed
+       excess / 4^added bases (the share a non-informative position would keep); an extension must exceed the
+       seed by z x Poisson sd; the best-scoring local maximum is kept. True: incremental-excess rule; False:
+       seedextender's rule (the most-signal local maximum; used with legacy=True);
     3. refinement: PWM from all sites within `mismatches` of the seed (build_motifs) -> IUPAC consensus
        (8-20 bits) -> new seed, until the seed repeats (at most max_iterations + 1 rounds);
+       refine_loop="single" (default; not with legacy=True): the extended seed is kept (one PWM build, no
+       seed change, so no jumps between binding modes; rescue_jumps is not needed); "full": the loop above;
        refine="expectation" (default; not with legacy=True): each column is first tested against the base
        composition expected from the background matches' flanks (G-test on corrected counts in site units,
        3 df, G >= refine_g, default p = 0.001); columns that do not differ become N, the others are scored as
@@ -671,7 +1126,40 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        refine="autoseed": consensus from the printed matrix against 25 % per base, as autoseed_v2.2.py;
     4. the seed-width motif (5 flank columns removed each side) is kept unless its gapped 6-mer similarity
        to an accepted motif (or to one of `existing` count matrices) exceeds similarity_cutoff.
+       accept_order="fold" (default; not with legacy=True): every seed is refined first and the motifs are then
+       accepted in order of the refined seed's enrichment (signal sites / expected), so the similarity filter
+       keeps the most specific representative of each binding mode, and common modes do not absorb rarer ones;
+       "z": by enrichment z (favours abundant motifs); "seed": in seed order (autoseed: by signal count).
+       leash (default None = off; not with legacy=True): a refinement step is accepted only if the original seed
+       lies within the new seed (either strand) with at most `leash` of its single bases changed or made
+       degenerate (else refinement stops at the current seed). Prevents jumps, but also blocks real changes
+       (Sahu et al.: leash=1 lost the E-box and ELF2 and did not keep NRF1; see docs/GUIDE.md).
+       rescue_jumps (default True; refine="expectation"): a seed that was distinct at the start but whose
+       refinement ended similar to an accepted motif (a jump, often to a more common motif) is refined again;
+       a step that makes it similar has its extension side (left / right) forbidden and is redone from the
+       current seed; the result is kept if it is distinct and passes the enrichment tests (motif["rescued"]:
+       path and forbidden side). Not for seeds lying within an accepted motif's seed (either strand), which
+       are duplicates from the start. Same in the ADM track.
 
+    5. ADM track (adm=True; not with legacy=True), separate from the PWM track so neither removes the other's
+       motifs: adjacent dinucleotide models (ADMs, spacek40 -dinuc counting: MotifSource.adm_counts; background
+       corrected as Generate_background_corrected_ADM with the data's lambda). adm_outside: mismatches allowed
+       outside the counted pair (0 = multinomial 2, default; 1 = multinomial 3: more sites, but diluted by weak
+       and random matches: a planted coupling fell from 45 to 5 sd and real-data ADMs matched the database less).
+       adm_loop="refine" (default): the PWM track's refinement loop (step 3, same consensus rule, excess rule,
+       iterations, enrichment tests and similarity rule), run on the ADM's column counts (dinucleotide pairs
+       counted over the site and 5 flank bases each side, so the seed can grow as in the PWM track) instead of
+       the PWM's, with its own list of accepted ADMs; "dedup": the PWM track's final seed (also when its PWM was
+       rejected as similar), then the similarity rule among ADMs. motif["adm"]: the seed-width ADM (spacek40
+       format); motif["adm_wide"]: with the flanks. Each ADM is tested against independence (= the PWM) at each
+       adjacent pair: G of the corrected 4 x 4 table vs the product of its margins, null from adm_sims parametric
+       bootstrap draws of signal and background counts (sampling error of both; beyond the draws, a scaled
+       chi-square fitted to them); a pair is dependent if p < adm_alpha / pairs and one dinucleotide deviates
+       by >= 4 sd (sd from signal and scaled background counts; guards against sites counted twice, e.g. a
+       palindromic site on both strands, which the bootstrap does not model); motif["adm_better"] only if 1..max(1, pairs // 3) pairs are dependent and in each the
+       two most deviating dinucleotides carry at least half of G (specific nucleotides; a small deviation in
+       many pairs or cells is taken as noise). Results: adm_motifs (list: name, original_seed, refined_seed, adm
+       {"mono", "trans"}, adm_counts, adm_test, adm_better, adm_note), adm_rejected, adm_svg.
     Returns dict: motifs (list of dicts: name, index, original_seed, refined_seed, counts (seed-width matrix,
     rows A C G T), wide_counts (with flanks), tf (predict_tf), original_counts / refined_counts (matched sites
     and %), iterations (seed path), svg), rejected (list: original_seed, reason), merged_svg, seeds
@@ -679,6 +1167,16 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     """
     if seed_sort not in ("signal", "excess") or (legacy and seed_sort != "signal"):
         raise ValueError('seed_sort must be "signal" (autoseed) or "excess" (not with legacy=True)')
+    if accept_order not in ("z", "fold", "seed"):
+        raise ValueError('accept_order must be "z", "fold" or "seed"')
+    if conditional not in (True, False, "shard"):
+        raise ValueError('conditional must be "shard", True or False')
+    if refine_loop not in ("full", "single"):
+        raise ValueError('refine_loop must be "single" or "full"')
+    if legacy:
+        refine_loop = "full"
+    if adm_loop not in ("refine", "dedup"):
+        raise ValueError('adm_loop must be "refine" or "dedup"')
     if refine not in ("expectation", "autoseed"):
         raise ValueError('refine must be "expectation" or "autoseed"')
     expect = refine == "expectation" and not legacy
@@ -708,9 +1206,15 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 "summary": fs["summary"]}
     # 2. extension
     ext_in = {"kmer": seeds["kmer"], "background": seeds["background"], "signal": seeds["signal"]}
-    ex = extend_seeds(signal, background, ext_in, max_extension, count_threshold, length_cutoff,
-                      conditional=(conditional and not legacy), z=z, prior=prior, robust=False, non_acgt=nacgt,
-                      threads=nth, **reg)
+    shard = conditional == "shard" and not legacy        # ADDED: shard extension (one-pass local max)
+    lam_s = 1.0
+    if shard:                                            # seed scale: signal total / background total
+        bgs = np.asarray(seeds["background"], float)
+        r = (np.asarray(seeds["signal"], float) - np.asarray(seeds["excess"], float))[bgs > 0] / bgs[bgs > 0]
+        lam_s = float(np.median(r)) if len(r) else 1.0
+    ex = extend_seeds(signal, background, ext_in, max_extension, 0 if shard else count_threshold, length_cutoff,
+                      conditional=("shard" if shard else bool(conditional and not legacy)), z=z, prior=prior,
+                      robust=False, non_acgt=nacgt, threads=nth, shard_lambda=lam_s, **reg)
     b = ex["best"]
     ext_order = sorted(range(len(b["kmer"])), key=lambda i: b["signal"][i], reverse=True)
     ext_seeds = [b["kmer"][i] for i in ext_order]
@@ -752,9 +1256,37 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                     nxt[i] = new
                 seen[i].append(new)
             cur = nxt
+        pwm_end = {}                                        # ADDED: seed -> (PWM rejection or None, final seed)
         history = []                                        # autoseed's global seed_history (legacy)
         shared_counts = {}                                  # autoseed's global seed_counts (legacy)
-        for idx, seed0 in enumerate(ext_seeds, start=1):
+        def final_seed(seed0):                          # ADDED: the loop below without side effects -> (seed, fail)
+            cur, it, nw, h = seed0, 0, "", []
+            while it <= max_iterations:
+                nw = run([cur])[0][1]
+                if nw and not _leash_ok(seed0, nw, leash):
+                    nw = cur
+                nw = _restrict(cur, nw, refine_loop)                 # ADDED
+                if it == max_iterations:
+                    return nw, "failed to converge"
+                if expect and (it > 0 or nw) and (not nw or excess(nw) < excess(cur) *
+                                                  float(length_cutoff) ** ((_iupac_ic(nw) - _iupac_ic(cur)) / 2)):
+                    return cur, None
+                if not nw:
+                    return nw, "empty seed"
+                if it > 0 and (nw == cur or nw in h):
+                    return nw, None
+                if it > 0:
+                    h.append(cur)
+                cur, it = nw, it + 1
+            return nw, None
+        order_idx = list(enumerate(ext_seeds, start=1))
+        if accept_order in ("z", "fold") and not legacy:   # ADDED: best refined motif first
+            zs, col = {}, 4 if accept_order == "z" else 5
+            for i_, s_ in order_idx:
+                nw, fl = final_seed(s_)
+                zs[i_] = float(cache[nw[:MAX_SEED]][col]) if (nw and not fl and run([nw])) else float("-inf")
+            order_idx.sort(key=lambda x: -zs[x[0]])
+        for idx, seed0 in order_idx:
             hist = history if legacy else []
             seed_counts = shared_counts if legacy else {}
             seed_counts[seed0] = run([seed0])[0][2]
@@ -762,6 +1294,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             fail = None
             while it <= max_iterations:
                 pr, new, sc = run([current])[0]
+                if new and not _leash_ok(seed0, new, leash):     # ADDED: leash: the original seed's core stays
+                    new = current
+                new = _restrict(current, new, refine_loop)           # ADDED: refine_loop
                 seed_counts[new] = sc
                 path.append(new)
                 if it == max_iterations:
@@ -784,16 +1319,19 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 current = new
                 it += 1
                 final = pr
+            pwm_end[seed0] = (fail or (None if (final and new) else "no consensus"), new)   # ADDED (ADM dedup loop)
             if fail or not final or not new:
                 rejected.append({"original_seed": seed0, "reason": fail or "no consensus", "iterations": path})
                 log("Seed %s: %s" % (seed0, fail))
                 continue
             if expect and run([new])[0] is not None and cache[new[:MAX_SEED]][4] < motif_z:   # ADDED
+                pwm_end[seed0] = ("not enriched", new)
                 rejected.append({"original_seed": seed0, "reason": "not enriched", "iterations": path,
                                  "z": float(cache[new[:MAX_SEED]][4])})
                 log("Seed %s: not enriched" % seed0)
                 continue
             if expect and min_fold and cache[new[:MAX_SEED]][5] < min_fold:                       # ADDED
+                pwm_end[seed0] = ("low enrichment", new)
                 rejected.append({"original_seed": seed0, "reason": "low enrichment", "iterations": path,
                                  "fold": float(cache[new[:MAX_SEED]][5])})
                 log("Seed %s: low enrichment" % seed0)
@@ -801,8 +1339,32 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             trimmed = [_trim(row, len(new)) for row in final]
             counts = np.array([[float(v) for v in row] for row in trimmed])
             wide = np.array([[float(v) for v in row] for row in final])
-            sim = [similarity_as_autoseed(motif_similarity(a, counts, gapped=6, fix_zero_columns=not legacy)["gapped"])
+            sim = [similarity_as_autoseed(motif_similarity(a, counts, gapped=6, fix_zero_columns=not legacy, only_gapped=True)["gapped"])
                    for a in accepted]
+            rescued = None
+            if any(v > similarity_cutoff for v in sim) and expect and rescue_jumps and refine_loop == "full":  # ADDED
+                def _cnt(sd):
+                    return np.array([[float(v) for v in row] for row in (_trim(rr, len(sd)) for rr in run([sd])[0][0])])
+
+                def _sim(cn):
+                    return any(similarity_as_autoseed(motif_similarity(a, cn, gapped=6, only_gapped=True)["gapped"]) > similarity_cutoff
+                               for a in accepted)
+
+                def _enr(sd):
+                    run([sd])
+                    return cache[sd[:MAX_SEED]][4] >= motif_z and not (min_fold and cache[sd[:MAX_SEED]][5] < min_fold)
+                rescued = _rescue_jump(seed0, lambda sd: run([sd])[0][1], _cnt, excess, _sim, _enr, length_cutoff,
+                                       max_iterations, [m_["refined_seed"] for m_ in motifs])
+                if rescued:
+                    new = rescued[0]
+                    final, sc_new = run([new])[0][0], run([new])[0][2]
+                    seed_counts[new] = sc_new
+                    path = path + ["rescue"] + rescued[1]["path"]
+                    trimmed = [_trim(row, len(new)) for row in final]
+                    counts = np.array([[float(v) for v in row] for row in trimmed])
+                    wide = np.array([[float(v) for v in row] for row in final])
+                    sim = [0.0]
+                    log("Seed %s rescued from a jump: %s (forbidden %s)" % (seed0, new, rescued[1]["forbidden"]))
             if any(v > similarity_cutoff for v in sim):
                 rejected.append({"original_seed": seed0, "reason": "similar", "iterations": path,
                                  "similarity": max(sim)})
@@ -812,7 +1374,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             name = "refined_model_%d_for_seed_%s.pfm" % (idx, seed0)
             m = {"name": name, "index": idx, "original_seed": seed0, "refined_seed": new, "counts": counts,
                  "wide_counts": wide, "tf": predict_tf(counts), "original_counts": seed_counts[seed0],
-                 "refined_counts": seed_counts[new], "iterations": path}
+                 "refined_counts": seed_counts[new], "iterations": path,
+                 "rescued": rescued[1] if rescued else None}
             m["svg"] = svg_logo(counts) if svg else None
             if best_match and not legacy:              # ADDED: best database match (bestmotif)
                 from .bestmatch import best_motif
@@ -824,6 +1387,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 m["alignment_svg"] = bm.get("svg")
             motifs.append(m)
             log("Seed %s -> %s ACCEPTED" % (seed0, new))
+        adm_res = None
+        if adm and not legacy:                              # ADDED: separate ADM track
+            adm_res = _adm_track(src, ext_seeds, adm_loop, (adm_one_per_read, adm_outside), pwm_end, run, excess, cache, refine_g,
+                                 length_cutoff, max_iterations, motif_z, min_fold, similarity_cutoff, adm_sims,
+                                 adm_alpha, nth, log, svg, rescue_jumps and refine_loop == "full", accept_order, leash,
+                                 refine_loop)
         reads = dict(src.reads)
     if legacy:                                              # the merged SVG read seed_counts at the end
         for m in motifs:
@@ -833,5 +1402,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                "dinucleotide_correction": dinuc,
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"]}
-    return {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
-            "seeds": seeds, "extensions": b, "summary": summary}
+    out = {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
+           "seeds": seeds, "extensions": b, "summary": summary}
+    if adm_res is not None:
+        out.update(adm_res)
+        summary["adm_motifs"] = len(adm_res["adm_motifs"])
+    return out

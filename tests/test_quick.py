@@ -162,3 +162,282 @@ def test_attribution_one_hot_and_projection():
     assert np.allclose(c, (h * x).sum(1))
     seqs2, c2 = _project(seqs, (h * x).sum(1))
     assert seqs2 == seqs and np.allclose(c2, c)
+
+
+# ---------------------------------------------------------------- keep_features (genint -keepfeatures)
+def _mat(s, hi=9.0, lo=0.1):
+    m = np.full((4, len(s)), lo)
+    for j, c in enumerate(s):
+        m["ACGT".index(c), j] = hi
+    return m
+
+
+def _random_reads(n, L, seed, plant=None, frac=0.5):
+    rnd = random.Random(seed)
+    out = []
+    for _ in range(n):
+        s = "".join(rnd.choice("ACGT") for _ in range(L))
+        if plant and rnd.random() < frac:
+            p = rnd.randrange(0, L - len(plant) + 1)
+            s = s[:p] + plant + s[p + len(plant):]
+        out.append(s)
+    return out
+
+
+def _score(m, s):
+    f = m / m.sum(axis=0)
+    return float(np.prod([f["ACGT".index(c), j] for j, c in enumerate(s)]))
+
+
+def test_keep_features_detection_brute_force():
+    """fixed threshold: features = every window (both strands) with score > scale/(1+scale), genint's rule"""
+    m = _mat("ACCGGAAGT", 5, 1)
+    reads = _random_reads(300, 40, 7, "ACCGGAAGT")
+    pv = 3.0
+    scale = np.exp(np.log(0.25) * m.shape[1] - np.log(10 ** -pv))
+    thr = scale / (1 + scale)
+    comp = str.maketrans("ACGT", "TGCA")
+    exp = []
+    for s in reads:
+        fs = []
+        for st in range(len(s) - 8):
+            for sd, w in ((0, s[st:st + 9]), (1, s[st:st + 9].translate(comp)[::-1])):
+                if thr < _score(m, w):
+                    fs.append((0, st, sd))
+        exp.append(fs)
+    r = tm.keep_features(reads, [m], pvalue=pv, threshold="fixed", rescan=False)
+    assert r["features"] == exp and sum(map(len, exp)) > 50
+    for s, o, k in zip(reads, r["sequences"], r["kept"]):
+        assert all(o[i] == s[i] for i in range(len(s)) if k[i])
+
+
+def test_keep_features_random_threshold_rate():
+    """random threshold (genint default): a window of score s matches with p = s / (s + (1 - s) * scale)"""
+    m = _mat("ACGTAC", 3, 1)
+    s = "ACGTAC"
+    sc = np.exp(np.log(0.25) * 6 - np.log(10 ** -2.0))
+    sx = _score(m, s)
+    p_exp = sx / (sx + (1 - sx) * sc)
+    rc = s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+    p_rc = _score(m, rc) / (_score(m, rc) + (1 - _score(m, rc)) * sc)
+    r = tm.keep_features([s] * 20000, [m], pvalue=2.0, rescan=False, randomize="shuffle", seed=3)
+    fw = np.mean([any(f[2] == 0 for f in x) for x in r["features"]])
+    rv = np.mean([any(f[2] == 1 for f in x) for x in r["features"]])
+    assert abs(fw - p_exp) < 0.02 and abs(rv - p_rc) < 0.02, (fw, p_exp, rv, p_rc)
+
+
+def test_keep_features_shuffles_keep_composition():
+    m = _mat("ACCGGAAGT")
+    reads = _random_reads(500, 60, 8, "ACCGGAAGT")
+    r1 = tm.keep_features(reads, [m], threshold="fixed", randomize="shuffle", seed=1)
+    r2 = tm.keep_features(reads, [m], threshold="fixed", randomize="dinucleotide_shuffle", seed=1)
+    for s, a, b, k1, k2 in zip(reads, r1["sequences"], r2["sequences"], r1["kept"], r2["kept"]):
+        assert sorted(c for c, k in zip(s, k1) if not k) == sorted(c for c, k in zip(a, k1) if not k)
+        assert all(a[i] == s[i] for i in range(len(s)) if k1[i]) and all(b[i] == s[i] for i in range(len(s)) if k2[i])
+        din = lambda x: sorted(x[i:i + 2] for i in range(len(x) - 1))
+        assert din(s) == din(b)
+    assert sum(a != s for a, s in zip(r2["sequences"], reads)) > 400      # actually shuffled
+
+
+def test_keep_features_adm_and_pfm_models(tmp_path):
+    rng = np.random.default_rng(0)
+    k = 6
+    tr = rng.dirichlet(np.ones(4), size=(4, k - 1))                         # a, j -> P(b)
+    adm = {"mono": rng.dirichlet(np.ones(4), size=k).T, "trans": tr.transpose(0, 2, 1).reshape(16, k - 1)}
+    tm.write_adm(str(tmp_path / "m.adm"), adm)
+    back = tm.read_adm(str(tmp_path / "m.adm"))
+    assert np.allclose(back["trans"], adm["trans"], atol=6e-4) and np.allclose(back["mono"], adm["mono"], atol=6e-4)
+    reads = ["A" * k] * 40000
+    r = tm.keep_features(reads, [], randomize="model", background=adm, seed=2)
+    X = np.array([[("ACGT".index(c)) for c in s] for s in r["sequences"]])
+    assert np.allclose(np.bincount(X[:, 0], minlength=4) / len(X), adm["mono"][:, 0], atol=0.01)
+    for j in range(k - 1):
+        for a in range(4):
+            sel = X[:, j] == a
+            if sel.sum() > 2000:
+                emp = np.bincount(X[sel, j + 1], minlength=4) / sel.sum()
+                assert np.allclose(emp, tr[a, j], atol=0.03), (j, a, emp, tr[a, j])
+    pfm = rng.dirichlet(np.ones(4), size=8).T * 100
+    r = tm.keep_features(["C" * 8] * 20000, [], randomize="model", background=pfm, seed=4)
+    X = np.array([[("ACGT".index(c)) for c in s] for s in r["sequences"]])
+    for j in range(8):
+        assert np.allclose(np.bincount(X[:, j], minlength=4) / len(X), pfm[:, j] / pfm[:, j].sum(), atol=0.012)
+
+
+def test_keep_features_markov_bridge_is_exact():
+    """one free base between kept bases a and c: P(b) proportional to T(a, b) T(b, c) (global 4 x 4 model)"""
+    D = np.array([[8, 1, 3, 2], [2, 1, 1, 6], [5, 2, 1, 1], [1, 4, 2, 3]], float)   # dinucleotide counts
+    T = D / D.sum(axis=1, keepdims=True)
+    m = _mat("GATTACA")
+    reads = ["GATTACA" + "A" + "TGTAATC"] * 30000                               # second copy = reverse complement
+    r = tm.keep_features(reads, [m], threshold="fixed", background=D, seed=5)
+    assert all(k[7] == 0 and k[:7].all() and k[8:].all() for k in r["kept"])
+    emp = np.bincount(["ACGT".index(s[7]) for s in r["sequences"]], minlength=4) / len(reads)
+    a, c = "ACGT".index("A"), "ACGT".index("T")
+    p = T[a] * T[:, c]
+    assert np.allclose(emp, p / p.sum(), atol=0.012), (emp, p / p.sum())
+
+
+def test_keep_features_estimated_model_and_threads():
+    m = _mat("ACCGGAAGT")
+    reads = _random_reads(400, 50, 9, "ACCGGAAGT")
+    a = tm.keep_features(reads, [m], threshold="fixed", background=None, order=1, threads=1, seed=11)
+    b = tm.keep_features(reads, [m], threshold="fixed", background=None, order=1, threads=4, seed=11)
+    assert a["sequences"] == b["sequences"] and a["features"] == b["features"]
+    cnt = np.ones((4, 4))
+    for s, k in zip(reads, a["kept"]):
+        for i in range(1, len(s)):
+            if k[i] == 0 and k[i - 1] == 0:
+                cnt["ACGT".index(s[i - 1]), "ACGT".index(s[i])] += 1
+    assert np.allclose(a["background"]["trans"].reshape(4, 4), cnt / cnt.sum(axis=1, keepdims=True))
+
+
+# ---------------------------------------------------------------- ADM track (adjacent dinucleotide models)
+def _adm_data(tmp_path, coupled, n=6000):
+    rnd = random.Random(1)
+    r = lambda: "".join(rnd.choice("ACGT") for _ in range(50))
+    sig = []
+    for _ in range(n):
+        s = r()
+        if rnd.random() < 0.5:
+            mid = rnd.choice(["AA", "TT"]) if coupled else rnd.choice("AT") + rnd.choice("AT")
+            p = rnd.randrange(0, 38)
+            s = s[:p] + "GACGT" + mid + "ACGTC" + s[p + 12:]
+        sig.append(s)
+    return _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", [r() for _ in range(n)])
+
+
+@pytest.mark.parametrize("coupled", [True, False])
+def test_adm_detects_planted_dependency(tmp_path, coupled):
+    sig, bg = _adm_data(tmp_path, coupled)
+    a = tm.autoseed(sig, bg, min_k=6, max_k=8, top_n=5, threads=2, best_match=False)
+    m = [x for x in a["adm_motifs"] if "ACGT" in x["refined_seed"]][0]
+    assert m["adm_better"] == coupled, m["adm_note"]
+    if coupled:
+        assert "AA" in m["adm_note"] or "TT" in m["adm_note"]
+    assert a["adm_svg"].startswith("<svg")
+    files = tm.write_results(a, str(tmp_path / "out" / "x"))
+    assert any(f.endswith(".adm") for f in files) and any(f.endswith("_summary.tsv") for f in files)
+    back = tm.read_adm([f for f in files if f.endswith(".adm")][0])
+    assert back["trans"].shape[0] == 16
+
+
+def test_adm_counts_rule(tmp_path):
+    """brute force: dinucleotide at seed pair j counted from sites (<= 2 mismatches, both strands) with no mismatch
+    outside the pair; a mismatch = base not allowed by the IUPAC letter (N allows any)"""
+    IU = {"A": "A", "C": "C", "G": "G", "T": "T", "R": "AG", "Y": "CT", "W": "AT", "N": "ACGT"}
+    comp = str.maketrans("ACGT", "TGCA")
+    reads = _random_reads(400, 30, 12, "ACGTAACGT", 0.6)
+    sig = _write_lines(tmp_path / "s.seq", reads)
+    bg = _write_lines(tmp_path / "b.seq", _random_reads(50, 30, 13))
+    for seed, out in (("ACGNACGT", 0), ("RCGTW", 0), ("ACGNACGT", 1)):
+        W, F = len(seed), 5
+        exp = np.zeros((W + 2 * F - 1, 16))                 # pairs over the site and 5 flank bases each side
+        for s in reads:
+            for o in (s, s.translate(comp)[::-1]):
+                for st in range(len(o) - W + 1):
+                    w = o[st:st + W]
+                    mis = [c not in IU[q] for c, q in zip(w, seed)]
+                    if sum(mis) > 2 + out:
+                        continue
+                    for j in range(-F, W + F - 1):
+                        if st + j < 0 or st + j + 1 >= len(o):
+                            continue
+                        inside = sum(mis[k] for k in (j, j + 1) if 0 <= k < W)
+                        if sum(mis) - inside <= out:
+                            exp[j + F, "ACGT".index(o[st + j]) * 4 + "ACGT".index(o[st + j + 1])] += 1
+        with tm.MotifSource(sig, bg) as src:
+            c = src.adm_counts([seed], outside=out)[0]
+        assert np.array_equal(c["signal_wide"], exp), seed
+        assert np.array_equal(c["signal"], exp[F:F + W - 1]), seed
+
+
+def test_pwm_counts_diagonal_rule_with_read_edges(tmp_path):
+    """build_motifs (mismatches=1) == Jolma 2013 Fig. 1B rule by brute force, sites at read edges included:
+    exact sites add every column, one-mismatch sites only the mismatched column; 5 flank bases each side"""
+    rnd = random.Random(5)
+    comp = str.maketrans("ACGT", "TGCA")
+    seed, w, F = "GATAAG", 6, 5
+    reads = []
+    for _ in range(1500):
+        s = "".join(rnd.choice("ACGT") for _ in range(rnd.randint(8, 30)))
+        if rnd.random() < 0.7:
+            site = list(seed)
+            if rnd.random() < 0.5:
+                site[rnd.randrange(w)] = rnd.choice("ACGT")
+            site = "".join(site)
+            if rnd.random() < 0.5:
+                site = site.translate(comp)[::-1]
+            p = rnd.choice([0, len(s) - w, rnd.randrange(0, len(s) - w + 1)])
+            s = s[:p] + site + s[p + w:]
+        reads.append(s)
+    exp = np.zeros((4, w + 2 * F))
+    for s in reads:
+        for o in (s, s.translate(comp)[::-1]):
+            for st in range(len(o) - w + 1):
+                mm = [o[st + j] != seed[j] for j in range(w)]
+                if sum(mm) > 1:
+                    continue
+                for k in range(-F, w + F):
+                    if 0 <= st + k < len(o) and not (0 <= k < w and sum(mm) == 1 and not mm[k]):
+                        exp["ACGT".index(o[st + k]), k + F] += 1
+    got = tm.build_motifs(_write_lines(tmp_path / "s.seq", reads), _write_lines(tmp_path / "b.seq", ["ACGTACGTACGT"]),
+                          [seed], mismatches=1, background_correction=False)["motifs"][0]["counts"]
+    assert np.array_equal(np.asarray(got), exp)
+
+
+def test_random_sequences_give_no_motifs(tmp_path):
+    """random signal vs random background: no PWM, no ADM; random pair tables do not test as dependent"""
+    from tss_motif.autoseed import MotifSource, _adm_test
+    rr = lambda n, sd: _random_reads(n, 60, sd)
+    sig, bg = _write_lines(tmp_path / "s.seq", rr(6000, 21)), _write_lines(tmp_path / "b.seq", rr(6000, 22))
+    a = tm.autoseed(sig, bg, min_k=6, max_k=8, top_n=20, threads=2, best_match=False)
+    assert not a["motifs"] and not a["adm_motifs"]
+    with MotifSource(sig, bg) as src:
+        for s in ("GATAAG", "CACGTG", "ACGTNNCG"):
+            t, better, _ = _adm_test(src.adm_counts([s])[0], 200, 0.01, np.random.default_rng(1))
+            assert not better
+
+
+def test_random_sequences_give_no_motifs_all_refinements(tmp_path):
+    """random data: no PWM with any extension rule x refine_loop combination"""
+    rr = lambda n, sd: _random_reads(n, 60, sd)
+    sig, bg = _write_lines(tmp_path / "s.seq", rr(6000, 23)), _write_lines(tmp_path / "b.seq", rr(6000, 24))
+    for cond in ("shard", True):
+        for rl in ("single", "full"):
+            a = tm.autoseed(sig, bg, min_k=6, max_k=8, top_n=20, threads=2, best_match=False, adm=False,
+                            conditional=cond, refine_loop=rl)
+            assert not a["motifs"], (cond, rl, [m["refined_seed"] for m in a["motifs"]])
+
+
+def test_shard_extension_rule_brute_force(tmp_path):
+    """shard extension: High flags of all 1-base flank extensions == the rule recomputed from the records
+    (smoothing as seedextender: (count + top-10 Hamming-1 neighbour mean at added positions) / 2, integer
+    arithmetic), score = smoothed signal - lambda x smoothed background - seed excess / 4 > z x Poisson sd;
+    the planted site is recovered; random seeds are not extended"""
+    rnd = random.Random(5)
+    site = "CATTGCGATA"
+    sig = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(6000)]
+    sig = [s[:p] + site + s[p + 10:] if rnd.random() < 0.3 else s for s, p in ((s, rnd.randrange(50)) for s in sig)]
+    bg = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(6000)]
+    fs, fb = _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", bg)
+    lam, z, seed = 1.1, 4.0, "TTGCGA"
+    r = tm.extend_seeds(fs, fb, [seed, "GTACCA"], 2, 0, 0.35, conditional="shard", shard_lambda=lam, z=z, threads=2)
+    E, best = r["extensions"], dict(zip(r["best"]["seed"], r["best"]["kmer"]))
+    S0, B0 = r["summary"]["seed_occurrences_signal"][0], r["summary"]["seed_occurrences_background"][0]
+    assert site[1:-1] in best[seed].upper() or best[seed].upper() in site, best[seed]
+    assert best["GTACCA"].upper() == "GTACCA"                 # random seed: no extension beyond noise
+    rec = {(E["pattern"][i].strip("ACGT"), E["kmer"][i]): i for i in range(len(E["kmer"]))   # pattern: dots only
+           if E["seed"][i] == seed and E["added_length"][i] == 1}
+    n = 0
+    for (pat, k), i in rec.items():
+        j = 0 if k[1:] == seed else len(k) - 1                # added position
+        nb = [rec.get((pat, k[:j] + b + k[j + 1:])) for b in "ACGT" if b != k[j]]
+        if any(x is None for x in nb):
+            continue                                          # a neighbour with 0 signal: not in the records
+        sm = lambda f: (int(E[f][i]) + sum(int(E[f][x]) for x in nb) // 3) // 2
+        score = sm("signal") - lam * sm("background") - (S0 - lam * B0) / 4
+        hi = score > z * np.sqrt(E["signal"][i] + lam * lam * E["background"][i] + 1.0)
+        assert bool(E["high"][i]) == bool(hi), (k, score)
+        n += 1
+    assert n >= 6

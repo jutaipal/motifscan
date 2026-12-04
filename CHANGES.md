@@ -1,5 +1,68 @@
 # Changes
 
+## v1.3.0 (2026-12-03)
+
+### New
+- Shard seed extension (`extend_seeds(conditional="shard", shard_lambda=...)`, in C in the seedextender code;
+  autoseed default `conditional="shard"`): one-pass local maximum on the graph of k-mers containing the seed,
+  score = smoothed excess - seed excess / 4^added bases (subtraction only), an extension must exceed the seed by
+  z x Poisson sd. `conditional=True` (incremental excess) and `False` (seedextender) remain.
+- `autoseed(refine_loop="single")` (default): the PWM is built once from the extended seed; the seed is not
+  changed, so seeds cannot jump between binding modes. `refine_loop="full"`: the previous refinement loop (with
+  jump rescue). Random reads and random genomic windows give no motifs with any combination; on the Sahu et al.
+  data and K562 / GM12878 / HepG2 ATAC peaks the new defaults give a higher mean database match (0.52 vs 0.41)
+  and no jumps (docs/GUIDE.md, "Shard extension and single build"). `conditional=True, refine_loop="full"`
+  reproduces v1.2.0; legacy=True is unchanged.
+- Tests: brute-force check of the shard extension rule, no motifs from random data with every extension /
+  refinement combination (tests/test_quick.py); shard mode in tests/asan_harness.c.
+
+### Thanks
+- Tim Kosfeld, for finding the read-edge bug in PWM counting (fixed in v1.2.0).
+
+## v1.2.0 (2026-12-03)
+
+### New
+- autoseed ADM track (adjacent dinucleotide models, spacek40 -dinuc counting in C: `MotifSource.adm_counts`,
+  `adm_from_counts`), separate from the PWM track (`adm_loop="refine"` default or `"dedup"`): `adm_motifs`,
+  `adm_rejected`, `adm_svg`; per ADM a test against the PWM (dependence at specific adjacent pairs beyond
+  sampling error): `adm_better`, `adm_note`, `adm_test`. `write_results` writes the PWM and ADM reports, .pfm,
+  .adm and a summary. Counts identical to spacek40 for seeds without N (`tests/test_adm_vs_spacek.py`).
+  Jump rescue (`rescue_jumps=True`, both tracks): a seed distinct at the start whose refinement ends similar
+  to an accepted motif is refined again with the extension that caused the jump forbidden (backtracking); on
+  the Sahu et al. data this keeps NRF1 (CGCATGCG, database match 0.75), TGCCCGGGCA and two gapped ACGT-half-site
+  seeds that otherwise jump to p53 / CREB-like motifs (PWMs 13 -> 17). Seeds lying within an accepted motif's
+  seed (either strand) are not rescued (duplicates from the start).
+  Acceptance order (`accept_order`): every seed is refined first, then motifs are accepted by enrichment
+  ("fold", default), z ("z") or seed order ("seed", as autoseed), both tracks. Sahu et al. data: "seed" 17 PWMs
+  (9 matching the database >= 0.3), "z" 16 (7), "fold" 20 (10; adds the CACGTG E-box (ARNT2 0.58), ELF2 0.73,
+  HOXC10 0.72, STAT-like 0.75; loses NRF1). motif_similarity: only_gapped and a per-matrix cache of the gapped
+  score vectors (identical results, motifsimilarity test unchanged); autoseed 141 s -> about 100 s.
+  `leash` option (default off): refinement keeps the original seed's core; tested, it blocks real changes
+  more than jumps (docs/GUIDE.md).
+  The ADM refine loop is the PWM track's loop run on the ADM's column counts (pairs counted into 5 flank bases
+  each side, so seeds grow as in the PWM track). autoseed takes about 1.5 x longer with the ADM track
+  (`adm=False` to skip).
+  `adm_outside` (0 = multinomial 2, default; 1 = multinomial 3), compared on the Sahu et al. data (docs/GUIDE.md).
+
+### Fixed
+- PWM counting skipped the first base of each oriented read (loop condition `sequence_length > 1`, copied from
+  localmax-motif.c line 402): a site starting at a read's first base (or ending at its last base, on the reverse
+  strand) lost that column's count. Fixed in normal mode (`Multinomial_add_to_pwm_from_bitstream`, new argument
+  `last_base`); legacy=True keeps the program's behaviour. Brute-force test of the Jolma 2013 Fig. 1B rule with
+  sites at read edges added to tests/test_quick.py (reported by Tim Kosfeld).
+- Tests: random signal vs random background gives no PWM and no ADM; ADM dependence p-values on random data
+  are calibrated (69 pairs: 4.3 % below 0.05, none below 0.01).
+
+## v1.1.0 (2026-12-03)
+
+### New
+- `keep_features` (genint-PWM -keepfeatures, in C): keep every motif match in each read, redraw the other bases
+  from a model (estimated from the reads, a position-specific PFM, an adjacent dinucleotide model (.adm), or one
+  base / dinucleotide model for all positions; dinucleotide models sampled exactly conditional on the kept bases)
+  or by a per-read mono- or dinucleotide shuffle; genint's random or fixed threshold, protect_flanks and rescan
+  filter. Feature detection identical to genint (`tests/test_keepfeatures_vs_genint.py`). `read_adm`,
+  `write_adm`, `read_pfm`. Tests added to `tests/test_quick.py`; `tests/asan_keepfeat.c`.
+
 ## v1.0.1 (2026-12-02)
 
 Bug fixes, one small addition to `attribution_motifs`, and automatic tests.

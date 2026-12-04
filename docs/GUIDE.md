@@ -260,7 +260,16 @@ carried over passively from the shorter k-mer: incremental excess `D = s_long - 
 `p0 = (b_long + prior x 0.25^n) / (b_short + prior)` is the background frequency of the added bases (shrunk
 towards 0.25 per base with `prior` = 20 pseudo-observations), must reach `z` (4) standard deviations. This stops
 extension along repeat consensus sequences, where the background (genomic) has the same extension.
-`conditional=False` is the original rule (signal counts only). Use a genomic (not shuffled) background when
+`conditional=False` is the original rule (signal counts only).
+
+`conditional="shard"` (new in v1.3.0; the autoseed default): one-pass local maximum on the graph of k-mers that
+contain the seed, subtraction only. Score of an extension by n bases = smoothed excess (signal - `shard_lambda` x
+background, each smoothed as seedextender: (count + mean of the top-10 Hamming-1 neighbours at the added
+positions) / 2) - seed excess / 4^n (the share a non-informative position would keep: motif excess is a thin
+"shard" in k-mer space, noise is isotropic). The seed scores 0; an extension counts only if its score exceeds
+`z` x Poisson sd (`sqrt(s + lambda^2 b + 1)`, raw counts); local maximum = no Hamming-1 neighbour, shorter or
+longer k-mer containing the seed scores higher; `best` = the local maximum with the highest score. Use
+`count_threshold=0` (long local maxima often have < 100 counts; autoseed does this). Use a genomic (not shuffled) background when
 repeats matter. Same region options and `non_acgt` as `find_seeds`.
 
 Differences from the seedextender program (identical results otherwise, tests): k-mers containing N are not
@@ -508,6 +517,149 @@ most over/under-represented k-mers), GC, and per motif sites per sequence, stran
 Example above (10 motifs, 80 bp promoter fragments): site rates within 20 % of real (most within 10 %), 2-mer r = 0.99, 6-mer
 r = 0.77 (Markov-only: 0.69) - the missing 6-mer structure is what the next version should model.
 
+### Shard extension and single build (defaults from v1.3.0)
+
+autoseed now extends each seed with `conditional="shard"` (section 8; lambda = the seeds' scale, signal total /
+background total) and builds the PWM once from the extended seed (`refine_loop="single"`): the seed is not
+changed by the PWM consensus, so a seed cannot jump to another binding mode, and `rescue_jumps` is not needed.
+`refine_loop="full"` is the refinement loop below (with jump rescue). Tested on random 80-bp reads, random
+genomic windows vs a dinucleotide-matched genome (no motifs with any combination), the Sahu et al. STARR-seq
+data and top-10k ATAC peaks vs dinucleotide-matched genome (database matches >= 0.3 / mean best-match score /
+accepted motifs whose final seed no longer contains the start seed's core):
+
+| | old default (incremental excess, full loop) | shard, full loop | shard, single (default) |
+|---|---|---|---|
+| Sahu et al. STARR-seq | 10 / 0.36 / 6 | 12 / 0.40 / 7 | 11 / 0.49 / 0 |
+| K562 ATAC | 11 / 0.44 / 2 | 11 / 0.46 / 7 | 10 / 0.56 / 0 |
+| GM12878 ATAC | 7 / 0.34 / 3 | 7 / 0.38 / 3 | 8 / 0.53 / 0 |
+| HepG2 ATAC | 8 / 0.49 / 3 | 10 / 0.53 / 3 | 8 / 0.48 / 0 |
+
+The single build gives fewer but more specific motifs (mean best-match score 0.52 vs 0.41) and no jumps; NRF1
+is kept on the Sahu data. The full loop finds a few more (e.g. CTCF in HepG2, HNF1A); use
+`refine_loop="full"` to recover them. Also tested and dropped: adding only IC-bearing flank letters of the
+consensus to a fixed core (fewer matches than either; on random data it fitted noise until the z gate above was
+added). `conditional=True, refine_loop="full"` reproduces v1.2.0.
+
+### Acceptance order (`accept_order="fold"`, default)
+
+All seeds are refined first; the refined motifs are then accepted best first, so the similarity filter keeps the
+best representative of each binding mode: "fold" (default) by enrichment (signal sites / expected), "z" by
+enrichment z (favours abundant motifs, which then absorb rarer ones), "seed" in seed order (autoseed_v2.2.py:
+by signal count). Sahu et al. data (PWM track; database matches >= 0.3): "seed" 17 PWMs (9), "z" 16 (7),
+"fold" 20 (10: adds the CACGTG E-box (ARNT2 0.58), ELF2 0.73, HOXC10 0.72 and a STAT-like motif 0.75; NRF1
+is lost). Same in the ADM track.
+
+### Jump rescue (`rescue_jumps=True`, default; only with `refine_loop="full"`)
+
+Refinement can make a seed jump to another, often more common motif, which the similarity filter then removes
+(Sahu et al. data: of 75 seeds rejected as similar, 67 were duplicates already at the start, 8 became similar
+only during refinement, e.g. NRF1 CGCATGCG and TGCCCGGGCA -> the p53 dimer, gapped ACGT half-site seeds -> CREB-like).
+Such a seed is refined again from its start; a step that makes it similar to an accepted motif has its
+extension (left and / or right of the current seed) forbidden and is redone from the current seed; it stops
+at the current seed when nothing is left to forbid. The result is kept if it is distinct and passes the
+enrichment tests (`motif["rescued"]`: path, forbidden side). Seeds lying within an accepted motif's seed
+(either strand, >= 6 identical bases) are duplicates, not jumps, and are not rescued. Sahu et al.: PWMs 13 -> 17
+(NRF1 0.75 database match, TGCCCGGGCA, ATCAnnnnnCGAC, TCATnnnGTCG); in all four, both extensions led to the jump,
+so the rescued motif is the unrefined seed. Same in the ADM track (`rescue_jumps=False`: off).
+
+### Leash (`leash`, default off)
+
+`leash=k`: a refinement step is kept only if the original seed lies within the new seed (either strand) with at
+most k of its single bases changed or made degenerate. Sahu et al. data (PWM track; database matches >= 0.3):
+
+| | PWMs | matched | mean | families matched |
+|---|---|---|---|---|
+| no leash, jump rescue (default) | 20 | 10 | 0.36 | adds the E-box (ARNT2) and ELF2 |
+| leash=1, rescue | 18 | 8 | 0.38 | |
+| leash=1, no rescue | 16 | 8 | 0.42 | |
+| leash=2, rescue | 18 | 8 | 0.36 | |
+
+The leash blocks real changes (half-site to full p53 dimer; the shifts that give the E-box and ELF2) and does
+not keep NRF1: with fold ordering NRF1 (GCGCATGCGC) is removed by the similarity filter against an accepted
+p53 half-site motif (shared CATG core, similarity 0.23 > 0.2), not by a jump. Kept as an option.
+
+### Adjacent dinucleotide models (ADMs) in autoseed
+
+```python
+a = tm.autoseed("sig.seq", "bg.seq")                       # adm=True, adm_loop="refine" (default)
+a["adm_motifs"], a["adm_rejected"], a["adm_svg"]           # ADM track; a["motifs"], a["merged_svg"]: PWM track
+[(m["refined_seed"], m["adm_better"], m["adm_note"]) for m in a["adm_motifs"]]
+tm.write_results(a, "out/run1")      # run1_pwm.svg, run1_adm.svg, .pfm per PWM, .adm per ADM, run1_summary.tsv
+```
+ADMs (P(base | previous base) at each step of the motif, MODER2 / spacek40 format) are built in a track separate
+from the PWMs, from the same extended seeds, so a PWM rejection never removes an ADM and vice versa:
+- counting (`MotifSource.adm_counts`, C, as spacek40 -dinuc): sites within 2 mismatches of the seed (a mismatch =
+  a base the IUPAC letter does not allow; N allows any); the dinucleotide at seed positions j, j+1 is counted
+  only from sites with no mismatch outside that pair, so the pair's two bases are free. All sites on both
+  strands (default), or `adm_one_per_read=True`: only reads with exactly one site, as spacek. `adm_outside=1`
+  (multinomial 3) also counts sites with one mismatch outside the pair. Tested on the Sahu et al. data and a
+  planted coupling; the default stays 0 (multinomial 2):
+
+  | | multinomial 2 (default) | multinomial 3 |
+  |---|---|---|
+  | signal sites per seed (median, PWM-track seeds) | 5,834 | 31,764 |
+  | split-half correlation of ADM tables | 0.41 | 0.63 |
+  | ADMs / marginals matching the database (>= 0.3; mean) | 12 / 6 (0.38) | 8 / 3 (0.31) |
+  | "ADM better" calls | 1 (CGnnnnCGT) | 2 (ETS, CGCCATCTT) |
+  | planted AA/TT coupling | +45 sd | +5 sd |
+  | random data, pairs with p < 0.01 | 0 % | 1.4 % |
+
+  More sites make multinomial-3 tables more reproducible, but they are weaker and random matches dilute the
+  motif's preferences: a planted coupling is 9 x weaker (a mixture of sites of different strength can also look
+  dependent);
+- background correction (`adm_from_counts`): as spacek's Generate_background_corrected_ADM, per pair (signal x
+  background / signal dinucleotides - lambda x background, negatives 0), lambda of the data;
+- `adm_loop="refine"` (default): the PWM track's own refinement loop (same consensus rule, excess rule,
+  iterations, enrichment tests and similarity rule) run on the ADM's column counts; the pairs are counted over
+  the site and 5 flank bases each side, so the seed can grow as in the PWM track. `adm_loop="dedup"`: the PWM
+  track's final seed. Duplicates are removed among ADMs only (own list), so the two tracks never remove each
+  other's motifs; `motif["adm"]`: seed-width ADM (spacek40 format), `motif["adm_wide"]`: with the flanks;
+- ADM vs PWM: at each adjacent pair, G of the corrected 4 x 4 table against independence (the PWM), null from
+  `adm_sims` (200) parametric bootstrap draws of signal and background counts (a scaled chi-square fitted to the
+  draws beyond them). A pair is dependent if p < `adm_alpha` (0.01) / pairs and one dinucleotide deviates by
+  >= 4 sd; `adm_better` only if 1..max(1, pairs / 3) pairs are dependent and in each the two most deviating
+  dinucleotides carry at least half of the deviation (specific nucleotides; many small deviations = noise);
+  `adm_note` names the pairs and dinucleotides. `adm_svg`: per ADM the base-frequency logo and per pair a 4 x 4
+  grid of log2(observed / independent), dependent pairs outlined.
+Tests: counts identical to spacek40 (`tests/test_adm_vs_spacek.py`; CCGGAAGT, GGAAGTGA, CCAATCAG, GGGGCGGG on 40 bp
+reads: printed ADM identical, background-corrected within 0.0008 from spacek's 3-decimal lambda; spacek differs
+for seeds with N, where it also counts sites with a mismatch outside the pair, and alternates strands for
+palindromic sites); brute-force counts (`tests/test_quick.py`); a planted AA/TT coupling is found (+45 sd) and an
+independent control is not. Sahu et al. STARR-seq (80 bp): 13 PWMs, 12 ADMs (the same families: ETS, AP-1, p53,
+CREB/ATF-like, CGCCATCTT, TTTCG, TCTCGCGAGA ...), one ADM better than its PWM (CGnnnnCGT, positions 1-2: GT
++4.4 sd); autoseed time about 1.5 x with the ADM track (`adm=False` to skip).
+
+### Keep features, randomize the rest (`keep_features`; genint-PWM -keepfeatures)
+
+```python
+mods = [m["counts"] for m in tm.autoseed("sig.seq", "bg.seq")["motifs"]]     # or PFM files: tm.read_pfm(path)
+K = tm.keep_features("sig.seq", mods, pvalue=3.5)                  # rest from a model estimated from the reads
+K = tm.keep_features("sig.seq", mods, background="80bak.pfm")      # genint: position-specific base frequencies
+K = tm.keep_features("sig.seq", mods, background="bg.adm")         # position-specific dinucleotide model (ADM)
+K = tm.keep_features("sig.seq", mods, background=dinuc_4x4)        # one dinucleotide model for all positions
+K = tm.keep_features("sig.seq", mods, randomize="dinucleotide_shuffle")   # or "shuffle" (per read)
+K["sequences"], K["kept"], K["features"], K["attempts"], K["limit_reached"]
+```
+Every match of every motif (both strands) in each read is kept at its position; all other bases are redrawn.
+Matching is genint's: window score = product of the motif's column frequencies; the read matches with a random
+threshold (genint default, probability score / (score + (1 - score) x scale)) or a fixed one (`threshold="fixed"`,
+genint -threshold), scale from `pvalue` (-log10, genint's 4th argument); `protect_flanks` also keeps bases next to
+each match. Redrawing (`randomize`):
+- "model": from `background` - None: estimated from the reads' bases outside matches (`order` 0 = bases, 1 =
+  dinucleotides; `position_specific`); a PFM (genint's 80bak.pfm: base frequencies per read position); an .adm file
+  (adjacent dinucleotide model, MODER2 format: 16 `ADM_DI` rows P(next | previous base) per position step, 4
+  `ADM_MONO` rows; `read_adm` / `write_adm`); 4 base frequencies or a 4 x 4 dinucleotide table for all positions.
+  Dinucleotide models are sampled exactly conditional on the kept bases on both sides of each stretch;
+- "shuffle": the read's other bases permuted (exact base counts per read);
+- "dinucleotide_shuffle": each stretch of other bases shuffled with the kept base on each side fixed (exact
+  dinucleotide counts per read, junctions included; a stretch at the read start keeps its first base).
+`rescan` (default on, as genint; genint -nofilter = False): a read is redrawn until no window containing a
+redrawn base matches, up to `max_attempts`. Non-ACGT bases are kept and never match (genint reads them as A).
+In C, threaded; results depend only on `seed`. 50,787 80-bp reads, 10 motifs: 0.8-1.7 s on 2 CPUs (genint 2.7 s).
+Tests: features identical to genint-PWM -keepfeatures -threshold (`tests/test_keepfeatures_vs_genint.py`: 149 and
+1,023 features at p 10^-3.5 and 10^-2.5); random-threshold match rate, ADM / PFM sampling frequencies, the exact
+conditioning, shuffle compositions and thread independence in `tests/test_quick.py`.
+
 ## 12. Region masks: peaks, promoters, repeats
 
 `scan_genome`, `count_kmers` and `find_seeds` accept:
@@ -615,6 +767,8 @@ python tests/test_motifs.py bg.seq signal.seq                 # tiling, lookahea
 python tests/test_background.py genome.fa peaks.narrowPeak dhs.bed   # C background builder == Python reference
 python tests/test_bestmotif_vs_cli.py /tmp/bestmotif query.pfm db_dir   # best_motif == bestmotif program
 python tests/test_attribution.py bg.seq signal.seq             # attribution_motifs (synthetic attributions)
+python tests/test_keepfeatures_vs_genint.py /tmp/genint 80bak.pfm reads.seq 3.5 m1.pfm m2.pfm   # == genint
+python tests/test_adm_vs_spacek.py /tmp/spacek bg40.seq sig40.seq 40 CCGGAAGT GGAAGTGA   # ADMs == spacek40
 ```
 Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).
 
