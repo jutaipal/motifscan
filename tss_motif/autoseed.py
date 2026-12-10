@@ -1086,7 +1086,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              refine="expectation", refine_g=16.27, motif_z=4.0, min_fold=1.2, best_match=True,
              min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0,
              adm=True, adm_loop="refine", adm_one_per_read=False, adm_sims=200, adm_alpha=0.01, adm_outside=0,
-             rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single"):
+             rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
+             known=False, known_frac=0.85, known_top=50, mode="denovo"):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1098,6 +1099,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        excess / 4^added bases (the share a non-informative position would keep); an extension must exceed the
        seed by z x Poisson sd; the best-scoring local maximum is kept. True: incremental-excess rule; False:
        seedextender's rule (the most-signal local maximum; used with legacy=True);
+    mode        "denovo" (default): discovery only; "known": no discovery, only the enrichment of known
+                motifs on these same sequences; "both": discovery, then the known table with the de novo
+                motif that matches each known one (giving `known=` sets mode to "both" by itself).
+    known       True = the whole database, or motif names / indices, or your own matrices or a file of them
+                (see known_motifs); known_frac is the match cutoff, known_top the number reported.
+
     3. refinement: PWM from all sites within `mismatches` of the seed (build_motifs) -> IUPAC consensus
        (8-20 bits) -> new seed, until the seed repeats (at most max_iterations + 1 rounds);
        refine_loop="single" (default; not with legacy=True): the extended seed is kept (one PWM build, no
@@ -1169,6 +1176,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         raise ValueError('seed_sort must be "signal" (autoseed) or "excess" (not with legacy=True)')
     if accept_order not in ("z", "fold", "seed"):
         raise ValueError('accept_order must be "z", "fold" or "seed"')
+    if mode not in ("denovo", "known", "both"):
+        raise ValueError('mode must be "denovo", "known" or "both"')
+    if known is not False and mode == "denovo":
+        mode = "both"                                    # known= given: report both unless told otherwise
+    if mode != "denovo" and known is False:
+        known = True                                     # mode="known"/"both" without known=: whole database
     if conditional not in (True, False, "shard"):
         raise ValueError('conditional must be "shard", True or False')
     if refine_loop not in ("full", "single"):
@@ -1190,6 +1203,19 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     reg = dict(signal_regions=signal_regions, background_regions=background_regions, exclude=exclude,
                background_exclude=background_exclude, pad=pad, summit=summit)
     nacgt = "skip" if legacy else non_acgt
+    def known_table(dn=None):                            # ADDED: known motifs on these same sequences
+        from .known import known_motifs
+        return known_motifs(signal, background, motifs=(None if known is True else known), frac=known_frac,
+                            signal_regions=signal_regions, background_regions=background_regions,
+                            summit=summit, exclude=exclude, background_exclude=background_exclude, pad=pad,
+                            threads=nth, top=known_top, denovo=dn)
+
+    if mode == "known":                                  # ADDED: no de novo discovery at all
+        k = known_table()
+        log("Known motifs: %d of %d reported" % (k["summary"]["reported"], k["summary"]["motifs"]))
+        return {"motifs": [], "rejected": [], "merged_svg": None, "seeds": None, "extensions": None,
+                "known": k, "summary": dict(k["summary"], mode="known")}
+
     # 1. seeds (autoseed: grep Localmax | sort -n -r -k5 | head -n top_n+1, then stable sort by signal, top_n)
     fs = find_seeds(signal, background, min_k, max_k, count_threshold, length_cutoff, non_acgt=nacgt,
                     sort=None, threads=nth, _legacy_scale=legacy, **reg)
@@ -1203,7 +1229,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     log("Found %d initial seeds" % len(order))
     if not order:
         return {"motifs": [], "rejected": [], "merged_svg": None, "seeds": seeds, "extensions": None,
-                "summary": fs["summary"]}
+                "summary": fs["summary"], **({"known": known_table()} if mode == "both" else {})}
     # 2. extension
     ext_in = {"kmer": seeds["kmer"], "background": seeds["background"], "signal": seeds["signal"]}
     shard = conditional == "shard" and not legacy        # ADDED: shard extension (one-pass local max)
@@ -1214,7 +1240,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         lam_s = float(np.median(r)) if len(r) else 1.0
     ex = extend_seeds(signal, background, ext_in, max_extension, 0 if shard else count_threshold, length_cutoff,
                       conditional=("shard" if shard else bool(conditional and not legacy)), z=z, prior=prior,
-                      robust=False, non_acgt=nacgt, threads=nth, shard_lambda=lam_s, **reg)
+                      robust=False, non_acgt=nacgt, threads=nth, shard_lambda=lam_s,
+                      **(dict({"shard_mt": True}, **dict(shard_opts or {})) if shard else {}), **reg)
     b = ex["best"]
     ext_order = sorted(range(len(b["kmer"])), key=lambda i: b["signal"][i], reverse=True)
     ext_seeds = [b["kmer"][i] for i in ext_order]
@@ -1404,6 +1431,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"]}
     out = {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
            "seeds": seeds, "extensions": b, "summary": summary}
+    if mode == "both":                                   # ADDED: the same sequences, scanned for known motifs
+        out["known"] = known_table(out)
+        summary["known_motifs"] = out["known"]["summary"]["reported"]
+        log("Known motifs: %d of %d reported" % (out["known"]["summary"]["reported"],
+                                                 out["known"]["summary"]["motifs"]))
     if adm_res is not None:
         out.update(adm_res)
         summary["adm_motifs"] = len(adm_res["adm_motifs"])

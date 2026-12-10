@@ -16,9 +16,56 @@
 #define NMOTIFS_ALL ((int)INLINED_MOTIFS_COUNT)
 
 /* ---------------- small accessors ---------------- */
+/* ADDED: motifs registered at run time (a user's own matrices), indexed after the inlined database, so the
+   same C scanner serves them; same layout as InlinedMotif but writable. */
+typedef struct { const char *name; short int width; double matrix[4][128]; } TssExtraMotif;
+static TssExtraMotif *tss_extra = NULL;
+static char **tss_extra_names = NULL;
+static int tss_extra_n = 0;
+
+void tss_motifs_clear_extra(void)
+{
+    for (int i = 0; i < tss_extra_n; i++) free(tss_extra_names[i]);
+    free(tss_extra_names); free(tss_extra);
+    tss_extra_names = NULL; tss_extra = NULL; tss_extra_n = 0;
+}
+
+/* names: n NUL-terminated strings one after another; mats: n x 4 x width[i] counts or frequencies */
+int tss_motifs_set_extra(int n, const int *widths, const char *names, const double *mats)
+{
+    tss_motifs_clear_extra();
+    if (n <= 0) return 0;
+    tss_extra = calloc((size_t)n, sizeof *tss_extra);
+    tss_extra_names = calloc((size_t)n, sizeof *tss_extra_names);
+    if (!tss_extra || !tss_extra_names) { tss_motifs_clear_extra(); return -1; }
+    const double *src = mats;
+    const char *nm = names;
+    for (int i = 0; i < n; i++) {
+        int w = widths[i];
+        if (w < 1 || w > 128) { tss_motifs_clear_extra(); return -2; }
+        tss_extra_names[i] = strdup(nm);
+        if (!tss_extra_names[i]) { tss_motifs_clear_extra(); return -1; }
+        nm += strlen(nm) + 1;
+        tss_extra[i].name = tss_extra_names[i];
+        tss_extra[i].width = (short int)w;
+        for (int b = 0; b < 4; b++) for (int j = 0; j < w; j++) tss_extra[i].matrix[b][j] = *src++;
+        tss_extra_n = i + 1;
+    }
+    return tss_extra_n;
+}
+
+int tss_motifs_extra_count(void) { return tss_extra_n; }
+int tss_motifs_total_count(void) { return NMOTIFS_ALL + tss_extra_n; }
+
+static const InlinedMotif *tss_motif_entry(int i)   /* ADDED: database, then the registered matrices */
+{
+    if (i < 0 || i >= NMOTIFS_ALL + tss_extra_n) return NULL;
+    return i < NMOTIFS_ALL ? &INLINED_MOTIFS[i] : (const InlinedMotif *)&tss_extra[i - NMOTIFS_ALL];
+}
+
 int tss_n_motifs(void) { return NMOTIFS_ALL; }
-const char *tss_motif_name(int k) { return (k >= 0 && k < NMOTIFS_ALL) ? INLINED_MOTIFS[k].name : NULL; }
-int tss_motif_width(int k) { return (k >= 0 && k < NMOTIFS_ALL) ? INLINED_MOTIFS[k].width : -1; }
+const char *tss_motif_name(int k) { const InlinedMotif *m = tss_motif_entry(k); return m ? m->name : NULL; }
+int tss_motif_width(int k) { const InlinedMotif *m = tss_motif_entry(k); return m ? m->width : -1; }
 void tss_constants(int *out) { out[0] = REL_N; out[1] = REL_OFF; out[2] = MAX_READ_LEN; out[3] = MAX_WIDTH_OF_PWM; }
 void tss_free(void *p) { free(p); }
 void tss_set_lookahead(int on) { use_lookahead = on ? 1 : 0; }   /* for testing: results are identical */
@@ -45,8 +92,8 @@ static int build_motifs(Motif *motifs, const int *sel, int nm, const double *cut
 {
     *nbuilt = 0;
     for (int k = 0; k < nm; k++) {
-        if (sel[k] < 0 || sel[k] >= NMOTIFS_ALL) return -3;
-        const InlinedMotif *im = &INLINED_MOTIFS[sel[k]];
+        const InlinedMotif *im = tss_motif_entry(sel[k]);   /* CHANGED: database or registered matrix */
+        if (!im) return -3;
         Motif *M = &motifs[k];
         if (im->width < 1 || im->width > 32) return -4;
         M->name = im->name; M->width = im->width; M->centre_offset = (im->width - 1) / 2;

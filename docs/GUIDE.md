@@ -269,8 +269,28 @@ positions) / 2) - seed excess / 4^n (the share a non-informative position would 
 "shard" in k-mer space, noise is isotropic). The seed scores 0; an extension counts only if its score exceeds
 `z` x Poisson sd (`sqrt(s + lambda^2 b + 1)`, raw counts); local maximum = no Hamming-1 neighbour, shorter or
 longer k-mer containing the seed scores higher; `best` = the local maximum with the highest score. Use
-`count_threshold=0` (long local maxima often have < 100 counts; autoseed does this). Use a genomic (not shuffled) background when
-repeats matter. Same region options and `non_acgt` as `find_seeds`.
+`count_threshold=0` (long local maxima often have < 100 counts; autoseed does this).
+
+`shard_mt` (default on from v1.5.0) widens the z gate to `sqrt(z^2 + 2a ln4)` for a candidate with `a` added
+bases: the gate tests one candidate while the local-max search looks at 4^a of them, so without it selection
+is under-corrected, more so at longer extensions. On the Sahu et al. data and K562 / GM12878 / HepG2 ATAC
+peaks it adds one database-matching motif on three of the four sets (ELF2, YY1, IRF2) at unchanged mean match
+score, and random sequence still yields nothing.
+
+Four further variants exist for experiments, all off by default and none an improvement on those four
+datasets; they are kept because each is defensible in theory and may suit other data. `shard_parent` anchors
+the null at the parent k-mer's excess / 4 instead of the seed's E0 / 4^a: right in theory, since the
+seed-anchored null inherits what the earlier positions gained, but the local-max rule already rejects the
+mis-ranked candidates, so in practice it extends further and admits weaker motifs. `shard_null="composition"`
+replaces 1/4 per added base with the flank base composition, which is inert with a composition-matched
+background because the excess has already subtracted it. `shard_smooth="mean"` or `"none"` change
+seedextender's top-10 neighbour smoothing. `shard_ic` and `shard_col` require a minimum information content,
+or a G test, per added position; the score already encodes this, and a fixed G cutoff is passed trivially
+because G scales with the counts. Also tested and rejected: masked-PWM site selection (leave one column out of
+the scoring, bits budget below the best achievable score - better than IUPAC on Sahu at 1 bit, worse on all
+three ATAC sets), ratio and surprisal corrections in place of subtraction, a per-column lambda, and a local
+background from the flanks of the same peaks (the flanks carry real sites, lambda falls from 0.99 to 0.85, so
+they subtract away part of the motif). Use a genomic (not shuffled) background when repeats matter. Same region options and `non_acgt` as `find_seeds`.
 
 Differences from the seedextender program (identical results otherwise, tests): k-mers containing N are not
 counted (the program counted N as A); an alignment read past the end of the sequence (garbage in the program)
@@ -716,6 +736,56 @@ Tests: features identical to genint-PWM -keepfeatures -threshold (`tests/test_ke
 conditioning, shuffle compositions, genome windows (same chromosome, outside the read's region and `exclude`)
 and thread independence in `tests/test_quick.py`.
 
+### Known motifs on the same sequences (v1.5.0)
+
+`autoseed(..., mode=)` chooses what is reported: `"denovo"` (default) discovery only, `"known"` no discovery
+at all, `"both"` discovery plus the known table. Giving `known=` sets `"both"` by itself.
+
+```python
+A = tm.autoseed(sig, bg, mode="both")                              # whole database beside the de novo motifs
+A = tm.autoseed(sig, bg, known=["MA0106.3_TP53"])                  # chosen database motifs
+A = tm.autoseed(sig, bg, known="my_motifs.pfm")                    # or your own matrices / a file of them
+K = tm.known_motifs(sig, bg, motifs=None, frac=0.85)               # the table on its own
+```
+
+`known_motifs` scans the signal and the background with the same scanner, regions, summit and exclusions that
+the discovery run uses, so the two sets of numbers are comparable. The table (`KNOWN_DTYPE`, sorted by z) gives
+per motif: hit counts in each set, hits per kb of ACGT actually scanned (so the two sets need not be the same
+size), fold = signal rate / background rate, and z = (s - e) / sqrt(e + 1) against the count expected from the
+background rate - a subtraction against Poisson error, as for seeds, rather than a ratio of small counts. With
+`mode="both"` each row also carries `denovo_match` and `denovo_score`: which de novo motif matched that known
+motif best, so it is visible which known motifs the run found by itself and which it missed.
+
+`motifs=` takes database names or indices, or your own matrices: a list of 4 x L arrays or `(name, matrix)`
+pairs, or a file of them, read with `motifteach.read_motifs` when that package is installed (pfm, jaspar, MEME,
+HOMER, TRANSFAC, CIS-BP) and as a 4-row `.pfm` otherwise. Own matrices are handed to the same C scanner, so
+they cost what database motifs cost (2 x 10,000 x 200 bp: 0.03 s for 2 matrices, 20 s for all 1,260).
+`known_frac` (0.85) is the match cutoff and `known_top` (50) the number of rows reported.
+
+```python
+idx = tm.register_motifs([("mine", counts), ("other", counts2)])    # -> indices after the database
+hits = tm.scan_genome("hg38.fa", motifs=idx, regions="peaks.bed")   # scanned like database motifs
+tm.clear_motifs()
+```
+
+`register_motifs` gives the C scanner your own count matrices (4 x L, rows A C G T, counts or frequencies,
+width 1-128) and returns their indices, which `scan_genome`, `scan_tss` and `known_motifs` accept as `motifs=`
+alongside database names. The registration is global, replaces any earlier one, and `clear_motifs()` removes
+it; `known_motifs` registers and clears by itself. Database indices and names keep their meaning, since the
+registered matrices are indexed after the database.
+
+### Motifs as convolution filters (v1.5.0)
+
+```python
+filt = tm.pwm_filters([m["counts"] for m in A["motifs"]], width=15, strands=2, scale=0.1)
+```
+
+`pwm_filters` returns motifs as log-odds convolution filters (numpy, so any framework): each motif centred and
+zero-padded, which is neutral in log-odds space, with reverse complements appended when `strands=2`. `log_odds`
+and `max_scores` are exposed for thresholds. This is the handoff to
+[motifteach](https://github.com/jutaipal/motifteach), which uses these filters to initialise a network's first
+layer and to teach a model the motifs it should be using; nothing here depends on it.
+
 ## 12. Region masks: peaks, promoters, repeats
 
 `scan_genome`, `count_kmers` and `find_seeds` accept:
@@ -796,6 +866,8 @@ Measured on one 2.3 GHz Xeon core, all 1,260 motifs, `frac=0.9`:
 | `autoseed`, same data, defaults | 40 s on 2 threads (autoseed_v2.2.py: 306 s) |
 | `generate_sequences`, 50,000 x 80 bp, order 2 | 6.5 s |
 | `gc_matched_background`, hg38, 10,000 peaks x 5, dinucleotide | 21 s (previous Python version: 464 s) |
+| `known_motifs`, database, 2 x 10,000 x 200 bp | 20 s for all 1,260 motifs |
+| `known_motifs`, 2 own matrices (registered with the same C scanner) | 0.03 s |
 
 Lower cutoffs are slower (more positions pass the early exit) and give many more hits. A single motif takes
 about 1.5 min per human genome on one thread, most of it reading and encoding the FASTA.
@@ -826,7 +898,9 @@ python tests/test_attribution.py bg.seq signal.seq             # attribution_mot
 python tests/test_keepfeatures_vs_genint.py /tmp/genint 80bak.pfm reads.seq 3.5 m1.pfm m2.pfm   # == genint
 python tests/test_adm_vs_spacek.py /tmp/spacek bg40.seq sig40.seq 40 CCGGAAGT GGAAGTGA   # ADMs == spacek40
 ```
-Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`).
+Each prints PASS/FAIL. `tests/asan_harness.c` runs the C functions under AddressSanitizer (compile with `-lz`);
+`tests/asan_register.c` does the same for the registered-motif table (set, overwrite, bad width, clear twice):
+`gcc -fsanitize=address,undefined -pthread -Isrc tests/asan_register.c src/tss_lib.c -lm -lz`.
 
 ## 15. Troubleshooting
 

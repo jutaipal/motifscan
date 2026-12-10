@@ -42,6 +42,30 @@ static long *se_seed_occ[2];                 /* seed occurrences per file (both 
    neighbour (Hamming 1, shorter, longer, containing the seed) with a higher score */
 static double se_shard_lambda = 1.0, se_shard_E0 = 0.0, se_shard_k1 = 0.0;
 void tss_ext_set_shard_lambda(double lam) { se_shard_lambda = lam; }
+/* ADDED (experiments): shard variants. null 0 = uniform (1/4 per added base), 1 = flank composition (estimated
+   from the single-base extensions of all seeds, or given); smooth 0 = raw counts, 1 = seedextender's blend of
+   the count and the top-10 Hamming-1 neighbours, 2 = blend with the mean of ALL neighbours (no selection bias);
+   col > 0 = every added position's 4 excesses must reject its composition null by a G test above this cutoff;
+   mt = 1 widens the z gate for the number of candidates of that length (z^2 + 2 ln 4^a). */
+static int se_shard_null = 0, se_shard_smooth = 1, se_shard_mt = 0;
+static double se_shard_col = 0.0, se_shard_ic = 0.0, se_shard_f[4] = {.25, .25, .25, .25};
+void tss_ext_set_shard_ic(double bits) { se_shard_ic = bits; }   /* ADDED: minimum information per added position */
+/* ADDED: parent-anchored null. The seed-anchored null E0 / 4^a inherits whatever the earlier added positions
+   gained, so a non-informative position after an informative one still scores positive (the local-max rule
+   still rejects it, but the ranking is wrong). Anchored at the parent the null is e(parent) / 4, one step at a
+   time. The parent's excesses for one (seed, added_length, gap configuration) are at most 4^3 = 64 numbers, so
+   they are computed once into a one-entry cache and reused across the 4^a children. */
+static int se_shard_parent = 0;
+void tss_ext_set_shard_parent(int on) { se_shard_parent = on; }
+static struct { int l, a, g0, g1, g2, filled; double v[64]; } se_pcache = {-1, -1, -1, -1, -1, 0};
+void tss_ext_set_shard_opts(int null_mode, int smooth_mode, double col_cut, int mt, const double *freq)
+{
+    se_shard_null = null_mode; se_shard_smooth = smooth_mode; se_shard_col = col_cut; se_shard_mt = mt;
+    if (freq) { double s = freq[0] + freq[1] + freq[2] + freq[3];
+                for (int i = 0; i < 4; i++) se_shard_f[i] = s > 0 ? freq[i] / s : .25; }
+    else for (int i = 0; i < 4; i++) se_shard_f[i] = .25;
+}
+void tss_ext_get_shard_freq(double *out) { for (int i = 0; i < 4; i++) out[i] = se_shard_f[i]; }
 
 static int se_cond_supported(long sL, long bL, long sS, long bS, int nadd)
 {
@@ -784,11 +808,90 @@ long int se_smooth_kmer_counts(long int *******results,
     return (original_count + neighbor_average) / 2;
 }
 
+static double se_shard_smoothed(long int *******results, SE_SingleAndTripleGapKmer *g, short int file)
+{   /* ADDED: smoothing variants */
+    if (se_shard_smooth == 0) return (double)se_smooth_kmer_counts(results, g, file, 0);
+    if (se_shard_smooth != 2) return (double)se_smooth_kmer_counts(results, g, file, 2);
+    if (se_Kmer_out_of_range_linear(results, g, file)) return 0.0;
+    long int *tab = results[file][g->original_kmer_number][g->added_length][g->gap_pos[0]][g->gap_pos[1]][g->gap_pos[2]];
+    long int kmer = g->triplegap_kmer_value, sum = 0;
+    int cnt = 0;
+    for (short int pos = 0; pos < g->added_length; pos++)
+        for (int b = 0; b < 4; b++) {
+            long int nb = (kmer & ~(3L << (2 * pos))) | ((long)b << (2 * pos));
+            if (nb != kmer) { sum += tab[nb]; cnt++; }
+        }
+    return (tab[kmer] + (cnt ? (double)sum / cnt : 0.0)) / 2.0;
+}
+
+static double se_shard_excess(long int *******results, SE_SingleAndTripleGapKmer *g)   /* ADDED */
+{
+    return se_shard_smoothed(results, g, 1) - se_shard_lambda * se_shard_smoothed(results, g, 0);
+}
+
+static double se_shard_null_share(long int kmer, short int added_length)   /* ADDED */
+{
+    if (se_shard_null == 0) return pow(0.25, added_length);
+    double q = 1.0;
+    for (short int pos = 0; pos < added_length; pos++) q *= se_shard_f[(kmer >> (2 * pos)) & 3];
+    return q;
+}
+
+static double se_shard_parent_excess(long int *******results, SE_SingleAndTripleGapKmer *g)
+{   /* ADDED: the better of the two parents (outermost added base dropped at either end) */
+    short int a = g->added_length;
+    if (a <= 1) return se_shard_E0;
+    if (!(se_pcache.filled && se_pcache.l == g->original_kmer_number && se_pcache.a == a
+          && se_pcache.g0 == g->gap_pos[0] && se_pcache.g1 == g->gap_pos[1] && se_pcache.g2 == g->gap_pos[2])) {
+        SE_SingleAndTripleGapKmer q = *g;
+        q.added_length = a - 1;
+        long int n = 1L << (2 * (a - 1));
+        for (long int v = 0; v < n; v++) { q.triplegap_kmer_value = v; se_pcache.v[v] = se_shard_excess(results, &q); }
+        se_pcache.l = g->original_kmer_number; se_pcache.a = a;
+        se_pcache.g0 = g->gap_pos[0]; se_pcache.g1 = g->gap_pos[1]; se_pcache.g2 = g->gap_pos[2];
+        se_pcache.filled = 1;
+    }
+    long int k = g->triplegap_kmer_value;
+    double p1 = se_pcache.v[k >> 2], p2 = se_pcache.v[k & ((1L << (2 * (a - 1))) - 1)];
+    return p1 > p2 ? p1 : p2;
+}
+
 static double se_shard_score(long int *******results, SE_SingleAndTripleGapKmer *g)   /* ADDED */
 {
     if (g->added_length == 0) return 0.0;
-    double s = se_smooth_kmer_counts(results, g, 1, 2), b = se_smooth_kmer_counts(results, g, 0, 2);
-    return s - se_shard_lambda * b - se_shard_E0 * pow(0.25, g->added_length);
+    if (se_shard_parent) {
+        double par = se_shard_parent_excess(results, g);
+        if (par < 0) par = 0;
+        return se_shard_excess(results, g) - par * (se_shard_null == 0 ? 0.25
+                                                    : se_shard_f[(g->triplegap_kmer_value >> (2 * (g->added_length - 1))) & 3]);
+    }
+    return se_shard_excess(results, g) - se_shard_E0 * se_shard_null_share(g->triplegap_kmer_value, g->added_length);
+}
+
+static int se_shard_columns_informative(long int *******results, SE_SingleAndTripleGapKmer *g)
+{   /* ADDED: G test per added position: are the 4 excesses further from the composition null than se_shard_col? */
+    if (se_shard_col <= 0.0 && se_shard_ic <= 0.0) return 1;
+    SE_SingleAndTripleGapKmer t = *g;
+    long int kmer = g->triplegap_kmer_value;
+    for (short int pos = 0; pos < g->added_length; pos++) {
+        double e[4], tot = 0.0;
+        for (int b = 0; b < 4; b++) {
+            t.triplegap_kmer_value = (kmer & ~(3L << (2 * pos))) | ((long)b << (2 * pos));
+            e[b] = se_shard_excess(results, &t);
+            if (e[b] < 0) e[b] = 0;
+            tot += e[b];
+        }
+        if (tot <= 0) return 0;
+        double G = 0.0, ic = 0.0;
+        for (int b = 0; b < 4; b++) {
+            double pb = e[b] / tot, exp_b = tot * se_shard_f[b];
+            if (e[b] > 0 && exp_b > 0) G += 2.0 * e[b] * log(e[b] / exp_b);
+            if (pb > 0) ic += pb * log2(pb / se_shard_f[b]);       /* ADDED: information of this column, in bits */
+        }
+        if (se_shard_col > 0.0 && G < se_shard_col) return 0;
+        if (se_shard_ic > 0.0 && ic < se_shard_ic) return 0;
+    }
+    return 1;
 }
 
 // inline function to check if another kmer count is higher than current kmer
@@ -2006,6 +2109,29 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
     long int *******counts = h->counts;
     short int background_subtraction = 0, scale_factor = 1;          /* as seedextender main() */
 
+    if (se_cond_mode == 2 && se_shard_null == 1 && se_shard_f[0] == .25 && se_shard_f[1] == .25
+        && se_shard_f[2] == .25 && se_shard_f[3] == .25) {   /* ADDED: flank composition from the data itself */
+        double acc[4] = {0, 0, 0, 0};
+        for (int l = 0; l < h->table.num_entries; l++) {
+            SE_SingleAndTripleGapKmer gi;
+            se_Set_original_gap_info_and_init(h->table.entries[l].sequence, &gi, h->max_ext, l);
+            double lam = se_shard_lambda;
+            do {
+                if (gi.added_length != 1) continue;
+                long int *tab = counts[1][l][1][gi.gap_pos[0]][gi.gap_pos[1]][gi.gap_pos[2]];
+                long int *tbg = counts[0][l][1][gi.gap_pos[0]][gi.gap_pos[1]][gi.gap_pos[2]];
+                for (int b = 0; b < 4; b++) {
+                    double e = (double)tab[b] - lam * (double)tbg[b];
+                    if (e > 0) acc[b] += e;
+                }
+            } while (se_move_gaps(&gi));
+        }
+        double s = acc[0] + acc[1] + acc[2] + acc[3];
+        if (s > 0) for (int i = 0; i < 4; i++) se_shard_f[i] = acc[i] / s;
+        fprintf(se_out, "shard flank composition A %.3f C %.3f G %.3f T %.3f\n",
+                se_shard_f[0], se_shard_f[1], se_shard_f[2], se_shard_f[3]);
+    }
+
     for (int l = 0; l < h->table.num_entries; l++) {
         SE_MergedKmer merged_kmer;
         SE_SingleAndTripleGapKmer gap_iter;
@@ -2015,6 +2141,7 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
         long S = h->occ[1][l], B = h->occ[0][l];
         se_cond_scale = B > 0 ? (double)S / (double)B : 1.0;
         se_shard_E0 = S - se_shard_lambda * B;                         /* ADDED: shard mode seed excess */
+        se_pcache.filled = 0;                                          /* ADDED: parent cache is per seed */
         do {
             long int total_number_of_kmers = 1 << (2 * gap_iter.added_length);
             for (long int kmer = 0; kmer < total_number_of_kmers; kmer++) {
@@ -2046,9 +2173,13 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
                     if (se_cond_mode)
                         higher_than_original = signal_count > S * pow(length_diff_cutoff, gap_iter.added_length)
                                                && se_cond_supported(signal_count, background_count, S, B, gap_iter.added_length);
-                    if (se_cond_mode == 2)   /* ADDED: beats the seed beyond noise: score > z x sd (Poisson, raw counts) */
+                    if (se_cond_mode == 2) {   /* ADDED: beats the seed beyond noise: score > z x sd (Poisson, raw counts) */
+                        double zz = se_cond_z;
+                        if (se_shard_mt) zz = sqrt(zz * zz + 2.0 * log(4.0) * gap_iter.added_length);
                         higher_than_original = se_shard_score(counts, &gap_iter) >
-                            se_cond_z * sqrt(signal_count + se_shard_lambda * se_shard_lambda * background_count + 1.0);
+                            zz * sqrt(signal_count + se_shard_lambda * se_shard_lambda * background_count + 1.0)
+                            && se_shard_columns_informative(counts, &gap_iter);
+                    }
                     if (higher_than_original) {
                         r->high = 1;
                         if (gap_iter.added_length == 1) by1_extended_kmer_has_higher_counts = 1;

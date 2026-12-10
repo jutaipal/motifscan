@@ -1,5 +1,32 @@
 # Changes
 
+## v1.5.0 (2026-12-10)
+
+### New
+- `autoseed(mode=)`: `"denovo"` (default), `"known"` (no discovery) or `"both"` - known motifs scanned on the
+  same sequences, with the same regions, summit and exclusions, so the numbers are comparable. `known=` takes
+  the whole database, chosen names / indices, or your own matrices or a file of them (read with
+  `motifteach.read_motifs` when installed); `known_frac`, `known_top`. With `"both"` each row carries the de
+  novo motif that matches it best, so the found and the missed known motifs are visible.
+- `known_motifs(...)`: the same table on its own - hits per kb of ACGT scanned, fold, and z against the count
+  expected from the background rate.
+- `register_motifs(matrices)` / `clear_motifs()`: hand your own count matrices to the C scanner; the returned
+  indices work in `scan_genome`, `scan_tss` and `known_motifs` next to database names, so own matrices cost
+  what database motifs cost (2 matrices over 2 x 10,000 x 200 bp: 0.03 s). `known_motifs` registers and clears
+  by itself, so no Python scanning loop is left in the package.
+- `pwm_filters`, `log_odds`, `max_scores`: motifs as log-odds convolution filters for sequence models (numpy,
+  any framework); the handoff to motifteach.
+- `extend_seeds(shard_mt=)` now defaults to True and autoseed's shard extension uses it: the z gate widens to
+  `sqrt(z^2 + 2a ln4)` for the 4^a candidates of that length. One more matched motif on three of four test
+  datasets at unchanged mean match score; random sequence still yields no motifs.
+- Experimental shard variants, all off by default: `shard_parent`, `shard_null="composition"`,
+  `shard_smooth`, `shard_ic`, `shard_col`. Tested on Sahu et al. and three ATAC sets; none improved on the
+  default, and docs/GUIDE.md records what each does and why it did not. Masked-PWM site selection (leave one
+  column out, bits budget), ratio and surprisal background corrections, a per-column lambda and a peak-flank
+  local background were also tested and are not shipped.
+- Tests: 30 (filters, known motifs with the database and with own matrices, registered matrices scanned
+  identically by `scan_genome` and `known_motifs`, the three modes).
+
 ## v1.4.0 (2026-12-04)
 
 ### New

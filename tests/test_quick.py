@@ -506,3 +506,90 @@ def test_keep_features_genome_sample_from(tmp_path):
                     if ok: break
                 if ok: break
             assert ok, "window outside sample_from"
+
+
+def test_pwm_filters_and_log_odds():
+    """pwm_filters: centred, zero-padded (neutral in log-odds space), reverse complement appended"""
+    lo = tm.log_odds(_mat(ETS))
+    assert lo.shape == (4, len(ETS))
+    assert lo[2, 3] > 1 and lo[0, 3] < -1
+    f = tm.pwm_filters([_mat(ETS)], width=15, strands=2, scale=1.)
+    assert f.shape == (2, 4, 15)
+    assert np.allclose(f[0, :, :3], 0) and np.allclose(f[0, :, -3:], 0)
+    assert np.allclose(f[1], f[0, ::-1, ::-1])
+    assert np.isclose(tm.max_scores(f)[0], lo.max(0).sum())          # padding adds nothing
+    assert np.isclose(tm.pwm_filters([_mat(ETS)], scale=.1)[0].max(), .1 * lo.max())
+    with pytest.raises(ValueError):
+        tm.pwm_filters([])
+
+
+def test_known_motifs_finds_the_planted_motif(tmp_path):
+    """known_motifs: the planted motif is enriched, a decoy is not; database and own-matrix paths agree"""
+    rnd = random.Random(21)
+    sig = []
+    for i in range(3000):
+        s = "".join(rnd.choice("ACGT") for _ in range(60))
+        if i % 2 == 0:
+            p = rnd.randrange(0, 50); s = s[:p] + ETS + s[p + len(ETS):]
+        sig.append(s)
+    bg = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(3000)]
+    fs, fb = _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", bg)
+    own = tm.known_motifs(fs, fb, motifs=[("planted", _mat(ETS)), ("decoy", _mat("CACACA"))], threads=2)
+    t = {r["name"]: r for r in own["table"]}
+    assert t["planted"]["fold"] > 5 and t["planted"]["z"] > 10
+    assert t["decoy"]["fold"] < 2
+    assert own["table"]["z"][0] >= own["table"]["z"][-1]             # sorted by z
+    db = tm.known_motifs(fs, fb, top=20, threads=2)
+    assert db["summary"]["motifs"] > 100                             # whole database scanned
+    assert any("EHF" in n or "ELK" in n or "ELF" in n or "ETV" in n or "FLI" in n or "ERG" in n
+               for n in db["table"]["name"][:10])                    # an ETS factor among the top hits
+    assert all(np.isfinite(db["table"]["z"]))
+
+
+def test_register_motifs_uses_the_c_scanner(tmp_path):
+    """own matrices registered with register_motifs are scanned exactly as database motifs are: known_motifs'
+    counts equal scan_genome's on the same sequences, names and widths come back, and the table is cleared"""
+    rnd = random.Random(31)
+    seqs = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(200)]
+    seqs[0] = seqs[0][:10] + ETS + seqs[0][10 + len(ETS):]
+    fa = tmp_path / "s.fa"
+    fa.write_text("".join(">r%d\n%s\n" % (i, s) for i, s in enumerate(seqs)))
+    M = _mat(ETS)
+    before = len(tm.motif_names())
+    idx = tm.register_motifs([("mine", M)])
+    assert idx == [before]
+    g = tm.scan_genome(str(fa), motifs=idx, frac=0.8, threads=1)
+    assert g["motifs"]["name"] == ["mine"] and int(g["motifs"]["width"][0]) == M.shape[1]
+    tm.clear_motifs()
+    k = tm.known_motifs(str(fa), str(fa), motifs=[("mine", M)], frac=0.8, threads=1)
+    assert int(k["table"]["signal"][0]) == len(g["hits"]) > 0        # same scanner, same counts
+    assert k["table"]["fold"][0] == pytest.approx(1.0)               # same file as signal and background
+    assert len(tm.motif_names()) == before                           # registration removed again
+    with pytest.raises(ValueError):
+        tm.register_motifs([np.ones((3, 5))])                        # not 4 rows
+    with pytest.raises(ValueError):
+        tm.scan_genome(str(fa), motifs=[10 ** 6])                    # index out of range
+
+
+def test_autoseed_mode_known_and_both(tmp_path):
+    """mode="known" skips discovery; mode="both" reports the known table beside the de novo motifs"""
+    rnd = random.Random(22)
+    sig = []
+    for i in range(3000):
+        s = "".join(rnd.choice("ACGT") for _ in range(60))
+        if i % 2 == 0:
+            p = rnd.randrange(0, 50); s = s[:p] + ETS + s[p + len(ETS):]
+        sig.append(s)
+    bg = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(3000)]
+    fs, fb = _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", bg)
+    kw = dict(min_k=6, max_k=8, top_n=20, threads=2, adm=False, svg=False)
+    k = tm.autoseed(fs, fb, mode="known", known_top=10, **kw)
+    assert k["motifs"] == [] and k["known"]["summary"]["reported"] <= 10
+    b = tm.autoseed(fs, fb, mode="both", known=[("planted", _mat(ETS))], **kw)
+    assert b["motifs"] and "known" in b and b["summary"]["known_motifs"] == 1
+    assert b["known"]["table"]["fold"][0] > 5
+    assert len(b["known"]["denovo_match"]) == 1                      # which de novo motif matched it
+    d = tm.autoseed(fs, fb, **kw)
+    assert "known" not in d                                         # default stays discovery only
+    with pytest.raises(ValueError):
+        tm.autoseed(fs, fb, mode="nonsense", **kw)

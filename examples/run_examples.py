@@ -204,4 +204,18 @@ print("\n9. keep_features: keep motif matches, redraw the other bases (genint -k
 K = tm.keep_features(seqs, [r["positive"]["motifs"][0]["counts"]], threshold="fixed", randomize="dinucleotide_shuffle")
 print("   %d of %d reads with a kept match; read 1 before / after:\n   %s\n   %s" % (
       sum(1 for f in K["features"] if f), len(seqs), seqs[0][:60], K["sequences"][0][:60]))
+# ---------------------------------------------------------------------------- 10. known motifs, same sequences
+print("\n10. known motifs on the same sequences (mode='both'), and motifs as convolution filters")
+A = tm.autoseed(p("reads.fa"), p("background_reads.txt"), min_k=5, max_k=8, top_n=10, count_threshold=20,
+                threads=2, adm=False, svg=False, mode="both", known_top=5)
+print("   de novo %d motifs; known table, top by z:" % len(A["motifs"]))
+for row, dn in zip(A["known"]["table"], A["known"]["denovo_match"]):
+    print("   %-38s fold %5.2f  z %7.1f  sites %5d/%-5d  de novo %s" % (
+          row["name"][:38], row["fold"], row["z"], row["signal"], row["background"], dn or "-"))
+K2 = tm.known_motifs(p("reads.fa"), p("background_reads.txt"),
+                     motifs=[("my_motif", A["motifs"][0]["counts"])], threads=2)
+print("   own matrix: fold %.2f, z %.1f" % (K2["table"]["fold"][0], K2["table"]["z"][0]))
+F = tm.pwm_filters([m["counts"] for m in A["motifs"]] or [tm.motif_db_matrix(SP1)], width=15, strands=2, scale=0.1)
+print("   pwm_filters -> %s log-odds filters (both strands) for a model's first layer" % (F.shape,))
+
 print("\nAll examples ran.")

@@ -17,7 +17,9 @@ __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds
            "generate_sequences", "compare_sequences", "keep_features", "adm_from_counts", "adm_svg", "write_results", "read_adm", "write_adm", "read_pfm", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE",
-           "attribution_motifs", "attribution_regions", "load_attributions"]
+           "attribution_motifs", "attribution_regions", "load_attributions",
+           "known_motifs", "KNOWN_DTYPE", "log_odds", "pwm_filters", "max_scores",
+           "register_motifs", "clear_motifs"]
 
 
 def _load():
@@ -82,9 +84,23 @@ _lib.tss_ext_occurrences.argtypes = [_vp, _long, _long]
 _lib.tss_ext_collect.restype = ctypes.c_int
 _lib.tss_ext_set_shard_lambda.argtypes = [ctypes.c_double]
 _lib.tss_ext_set_shard_lambda.restype = None
+_lib.tss_ext_set_shard_opts.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                        ctypes.POINTER(ctypes.c_double)]
+_lib.tss_ext_set_shard_opts.restype = None
+_lib.tss_ext_set_shard_ic.argtypes = [ctypes.c_double]
+_lib.tss_ext_set_shard_ic.restype = None
+_lib.tss_ext_set_shard_parent.argtypes = [ctypes.c_int]
+_lib.tss_ext_set_shard_parent.restype = None
 _lib.tss_ext_collect.argtypes = [_vp, ctypes.c_long, ctypes.c_double, ctypes.c_int, ctypes.c_int, ctypes.c_double,
                                  ctypes.c_double, ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
 
+_lib.tss_motifs_set_extra.argtypes = [ctypes.c_int, ndpointer(np.int32, flags="C_CONTIGUOUS"), _cp,
+                                      ndpointer(np.float64, flags="C_CONTIGUOUS")]
+_lib.tss_motifs_set_extra.restype = ctypes.c_int
+_lib.tss_motifs_clear_extra.argtypes = []
+_lib.tss_motifs_clear_extra.restype = None
+_lib.tss_motifs_total_count.argtypes = []
+_lib.tss_motifs_total_count.restype = ctypes.c_int
 _lib.tss_motif_data_new.restype = _vp
 _lib.tss_motif_data_new.argtypes = ([_cp, _cp, ctypes.c_int, ctypes.c_int, ctypes.c_int, _long,
                                      ctypes.POINTER(ctypes.c_int)] + _REG_ARGS + _REG_ARGS)
@@ -134,6 +150,52 @@ def _rel_label(rel0):
     return np.where(rel0 >= 0, rel0 + 1, rel0)
 
 
+def register_motifs(matrices, names=None):
+    """Hand your own count matrices to the C scanner, so `scan_genome`, `scan_tss` and `known_motifs` treat
+    them like database motifs (same speed, same cutoff rule). -> the indices to pass as `motifs=`.
+
+    matrices  list of 4 x L arrays (rows A C G T; counts or frequencies), or (name, matrix) pairs
+    names     optional names, one per matrix
+
+    The registration is global and replaces any earlier one; `clear_motifs()` removes it. Indices start at the
+    end of the database, so database indices and names keep their meaning."""
+    mats, nms = [], []
+    for i, m in enumerate(matrices):
+        if isinstance(m, (tuple, list)) and len(m) == 2 and isinstance(m[0], str):
+            nms.append(m[0]); m = m[1]
+        else:
+            nms.append(None)
+        a = np.asarray(m, float)
+        if a.ndim != 2 or a.shape[0] != 4:
+            raise ValueError("matrix %d: expected 4 x L (rows A C G T), got %s" % (i, a.shape))
+        if a.shape[1] < 1 or a.shape[1] > 128:
+            raise ValueError("matrix %d: width %d outside 1-128" % (i, a.shape[1]))
+        if not np.isfinite(a).all() or a.min() < 0:
+            raise ValueError("matrix %d: negative or non-finite values" % i)
+        mats.append(np.ascontiguousarray(a, float))
+    if names is not None:
+        if len(names) != len(mats):
+            raise ValueError("names: %d for %d matrices" % (len(names), len(mats)))
+        nms = list(names)
+    nms = [n if n else "registered%d" % (i + 1) for i, n in enumerate(nms)]
+    if not mats:
+        clear_motifs()
+        return []
+    widths = np.array([m.shape[1] for m in mats], np.int32)
+    blob = b"".join(n.encode() + b"\0" for n in nms)
+    flat = np.ascontiguousarray(np.concatenate([m.ravel() for m in mats]), float)
+    rc = _lib.tss_motifs_set_extra(len(mats), widths, blob, flat)
+    if rc != len(mats):
+        raise RuntimeError("register_motifs failed (%d)" % rc)
+    base = len(_NAMES)
+    return list(range(base, base + len(mats)))
+
+
+def clear_motifs():
+    """remove matrices registered with register_motifs"""
+    _lib.tss_motifs_clear_extra()
+
+
 def _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, default_frac):
     """-> selected indices, per-motif cutoff values, per-motif is_score flags."""
     if motifs is None:
@@ -143,11 +205,17 @@ def _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, default_frac):
             motifs = [motifs]
         sel = []
         for n in motifs:
-            if n not in _INDEX:
+            if isinstance(n, (int, np.integer)):        # ADDED: index, incl. motifs registered by register_motifs
+                i = int(n)
+                if not 0 <= i < _lib.tss_motifs_total_count():
+                    raise ValueError("motif index out of range: %d" % i)
+            elif n in _INDEX:
+                i = _INDEX[n]
+            else:
                 raise ValueError("motif name not found (exact match required): %s" % n)
-            if _INDEX[n] in sel:
-                raise ValueError("motif listed twice: %s" % n)
-            sel.append(_INDEX[n])
+            if i in sel:
+                raise ValueError("motif listed twice: %s" % (n,))
+            sel.append(i)
     if not sel:
         raise ValueError("no motifs selected")
     if frac is not None and score is not None:
@@ -201,8 +269,13 @@ def _take_array(ptr, nbytes, dtype):
             _lib.tss_free(ptr)
 
 
+def _motif_name(k):
+    return _NAMES[k] if k < len(_NAMES) else _lib.tss_motif_name(k).decode()     # ADDED: registered matrices
+
+
 def _motif_table(sel, mot):
-    return {"name": [_NAMES[k] for k in sel], "width": _WIDTHS[sel].copy(),
+    return {"name": [_motif_name(k) for k in sel],
+            "width": np.array([_WIDTHS[k] if k < len(_WIDTHS) else _lib.tss_motif_width(k) for k in sel], np.int32),
             "min_score": mot[:, 0].copy(), "max_score": mot[:, 1].copy(), "cutoff": mot[:, 2].copy()}
 
 
@@ -744,7 +817,8 @@ def _parse_seed(s):
 def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100, length_cutoff=0.35,
                  conditional=True, z=4.0, prior=20.0, robust=False, signal_regions=None, background_regions=None,
                  exclude=None, background_exclude=None, pad=0, summit=None, non_acgt="split", threads=None,
-                 max_memory_gb=8.0, shard_lambda=1.0):
+                 max_memory_gb=8.0, shard_lambda=1.0, shard_null="uniform", shard_smooth="top10",
+                 shard_col=0.0, shard_mt=True, shard_ic=0.0, shard_parent=False):
     """Extend seeds by up to max_extension bases (flanks and gap filling), as seedextender.
 
     seeds           find_seeds() result, or a list of seed k-mers (ACGT, optional internal block of n)
@@ -759,6 +833,19 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
                     False: seedextender's original rule (signal counts only).
                     "shard": one-pass local max of score = smoothed excess (signal - shard_lambda x background)
                     - seed excess / 4^added bases; best = the local max with the highest (unsmoothed) score.
+                    shard_null  "uniform" (1/4 per added base) or "composition" (the flank base composition,
+                                estimated from every seed's single-base extensions)
+                    shard_smooth "top10" (seedextender's blend with the top-10 Hamming-1 neighbours), "mean"
+                                (blend with the mean of all neighbours) or "none"
+                    shard_col   if > 0, every added position's four excesses must reject the composition null
+                                by a G test above this cutoff (3 df: 7.8 is p 0.05, 11.3 is p 0.01)
+                    shard_ic    if > 0, every added position must carry at least this many bits (the four
+                                excesses as a distribution against shard_null): scale-free, unlike shard_col
+                    shard_parent anchor the null at the parent (its excess / 4) instead of at the seed
+                                (E0 / 4^added): one step at a time, so an informative position no longer
+                                inflates the positions after it
+                    shard_mt    widen the z gate for the number of candidates of that length (default on:
+                                z^2 + 2a ln4, since the local-max search looks at 4^a candidates)
     robust          seedextender's robust option (competitor counts + sqrt(count)); not used when conditional
     region options, non_acgt, threads   as find_seeds (k-mers containing N are never counted)
 
@@ -817,6 +904,12 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
         op, on = _vp(), _sz()
         shard = isinstance(conditional, str) and conditional == "shard"
         _lib.tss_ext_set_shard_lambda(float(shard_lambda))
+        _nm = {"uniform": 0, "composition": 1}; _sm = {"none": 0, "top10": 1, "mean": 2}
+        if shard_null not in _nm or shard_smooth not in _sm:
+            raise ValueError('shard_null must be "uniform" or "composition"; shard_smooth "top10", "mean" or "none"')
+        _lib.tss_ext_set_shard_opts(_nm[shard_null], _sm[shard_smooth], float(shard_col), int(bool(shard_mt)), None)
+        _lib.tss_ext_set_shard_ic(float(shard_ic))
+        _lib.tss_ext_set_shard_parent(int(bool(shard_parent)))
         rc = _lib.tss_ext_collect(h, int(count_threshold), float(length_cutoff), int(bool(robust)),
                                   2 if shard else int(bool(conditional)), float(z), float(prior), ctypes.byref(op), ctypes.byref(on))
         if rc != 0:
@@ -874,3 +967,5 @@ from .generate import (fit_generative_model, generate_sequences, compare_sequenc
 from .background import gc_matched_background                               # noqa: E402
 from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_svg   # noqa: E402
 from .attribution import attribution_motifs, attribution_regions, load_attributions   # noqa: E402
+from .known import known_motifs, KNOWN_DTYPE                                # noqa: E402
+from .filters import log_odds, pwm_filters, max_scores                      # noqa: E402
