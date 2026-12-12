@@ -5,7 +5,7 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.5.0; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.6.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Theoretical basis

@@ -433,7 +433,8 @@ static void *bm_worker(void *arg)
     for (;;) {
         int i = atomic_fetch_add(w->next, 1);
         if (i >= w->nsel) break;
-        const InlinedMotif *m = &INLINED_MOTIFS[w->sel[i]];
+        const InlinedMotif *m = tss_motif_entry(w->sel[i]);   /* CHANGED: database or a registered matrix */
+        if (!m) { w->score[i] = -1.0; continue; }
         bm_load(&db, &m->matrix[0][0], m->width, 128);
         bm_normalize(&db); bm_log_ratio(&db);
         short int max_pwm_width = (w->qbase->width > db.width) ? w->qbase->width : db.width;
@@ -520,7 +521,10 @@ int tss_best_match(const double *query, int w, int gapped, int k1, int k2, int a
         for (long long v = n2; v > 0; v--) qs2[n2 - v] = bm_fastKmerscore(qf.row, qf.width, v, secondlength);
     } else if (fast && !adjust) {                      /* fast: query 10^score per gap (ADDED) */
         int maxw = w;
-        for (int i = 0; i < nsel; i++) if (INLINED_MOTIFS[sel[i]].width > maxw) maxw = INLINED_MOTIFS[sel[i]].width;
+        for (int i = 0; i < nsel; i++) {                      /* CHANGED: bounds-checked accessor */
+            const InlinedMotif *mi = tss_motif_entry(sel[i]);
+            if (mi && mi->width > maxw) maxw = mi->width;
+        }
         maxgap = maxw - 2 * gk;
         int n = 1 << (2 * gk);
         fq.k = gk; fq.n = n; fq.maxgap = maxgap;
@@ -544,7 +548,10 @@ int tss_best_match(const double *query, int w, int gapped, int k1, int k2, int a
         use_fast = 1;
     } else {                                           /* per gap, up to the widest selected motif */
         int maxw = w;
-        for (int i = 0; i < nsel; i++) if (INLINED_MOTIFS[sel[i]].width > maxw) maxw = INLINED_MOTIFS[sel[i]].width;
+        for (int i = 0; i < nsel; i++) {                      /* CHANGED: bounds-checked accessor */
+            const InlinedMotif *mi = tss_motif_entry(sel[i]);
+            if (mi && mi->width > maxw) maxw = mi->width;
+        }
         maxgap = maxw - 2 * gk;
         long long n = (long long)pow(4, gk);
         qsg = calloc(maxgap + 1 > 0 ? maxgap + 1 : 1, sizeof(double *));      /* maxgap < 0: no gap fits */
@@ -658,11 +665,12 @@ int tss_best_match_contam(const double *query, int w, int gapped, int k1, int k2
 int tss_best_match_align(const double *query, int w, int idx, int *strand_out, int *position_out,
                          double *position_score_out, double *oriented_out)
 {
-    if (idx < 0 || idx >= INLINED_MOTIFS_COUNT || w < 1 || w > 128) return -2;
+    if (idx < 0 || w < 1 || w > 128) return -2;   /* CHANGED: registered matrices too (checked below) */
     BmPwm qp, rc, mfp;
     if (bm_alloc(&qp) || bm_alloc(&rc) || bm_alloc(&mfp)) { bm_release(&qp); bm_release(&rc); bm_release(&mfp); return -1; }
     bm_load(&qp, query, w, w); bm_normalize(&qp);
-    const InlinedMotif *m = &INLINED_MOTIFS[idx];
+    const InlinedMotif *m = tss_motif_entry(idx);             /* CHANGED: database or a registered matrix */
+    if (!m) { bm_release(&qp); bm_release(&rc); bm_release(&mfp); return -3; }
     bm_load(&mfp, &m->matrix[0][0], m->width, 128); bm_normalize(&mfp);
     bm_add_flanks(&mfp, (short int)w, 0.25);
     rc.width = qp.width;                                  /* Reverse_complement_normalized_pwm */
@@ -723,7 +731,8 @@ int tss_best_match_alignscores(const double *query, int w, const int *sel, int n
         for (int j = 0; j < w; j++) { double y = 2; for (int n = 0; n < 4; n++) y += c->row[n][j] * log2(c->row[n][j] + bm_pseudocount); qic[s][j] = y; }
     }
     for (int i = 0; i < nsel; i++) {
-        const InlinedMotif *m = &INLINED_MOTIFS[sel[i]];
+        const InlinedMotif *m = tss_motif_entry(sel[i]);      /* CHANGED: database or a registered matrix */
+        if (!m) { out[i] = -1.0; continue; }
         bm_load(&mfp, &m->matrix[0][0], m->width, 128); bm_normalize(&mfp);
         bm_add_flanks(&mfp, (short int)w, 0.25);
         double mic[BM_MAXW];
@@ -749,11 +758,13 @@ int tss_best_match_alignscores(const double *query, int w, const int *sel, int n
 }
 
 int tss_motif_db_count(void) { return INLINED_MOTIFS_COUNT; }
-const char *tss_motif_db_name(int i) { return INLINED_MOTIFS[i].name; }
-int tss_motif_db_width(int i) { return INLINED_MOTIFS[i].width; }
+const char *tss_motif_db_name(int i) { const InlinedMotif *m = tss_motif_entry(i); return m ? m->name : NULL; }
+int tss_motif_db_width(int i) { const InlinedMotif *m = tss_motif_entry(i); return m ? m->width : -1; }
 void tss_motif_db_matrix(int i, double *out)       /* counts [4][width] */
 {
-    for (int b = 0; b < 4; b++) for (int j = 0; j < INLINED_MOTIFS[i].width; j++) out[b * INLINED_MOTIFS[i].width + j] = INLINED_MOTIFS[i].matrix[b][j];
+    const InlinedMotif *m = tss_motif_entry(i);              /* CHANGED: bounds-checked */
+    if (!m) return;
+    for (int b = 0; b < 4; b++) for (int j = 0; j < m->width; j++) out[b * m->width + j] = m->matrix[b][j];
 }
 
 #if defined(__GNUC__) && !defined(__clang__)

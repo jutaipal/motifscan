@@ -593,3 +593,84 @@ def test_autoseed_mode_known_and_both(tmp_path):
     assert "known" not in d                                         # default stays discovery only
     with pytest.raises(ValueError):
         tm.autoseed(fs, fb, mode="nonsense", **kw)
+
+
+def test_column_difference_noise_and_real_change():
+    """the column statistic: identical and resampled replicates are the same motif at any depth, a single
+    changed base makes them different, and it reports where"""
+    M = _mat(ETS)
+    same = tm.column_difference(M, M)
+    assert not same["differs"] and same["columns"] == 0 and same["offset"] == 0 and same["strand"] == 1
+    rng = np.random.default_rng(7)
+    f = M / M.sum(0, keepdims=True)
+    for n in (200, 5000):
+        r1 = np.array([rng.multinomial(n, f[:, j]) for j in range(f.shape[1])]).T.astype(float)
+        r2 = np.array([rng.multinomial(n, f[:, j]) for j in range(f.shape[1])]).T.astype(float)
+        d = tm.column_difference(r1, r2)
+        assert not d["differs"], (n, d["columns"], max(d["shift"]))
+    alt = M.copy(); alt[:, 0] = [1, 90, 1, 5]                   # one base swapped at the first position
+    d = tm.column_difference(alt, M)
+    assert d["differs"] and d["columns"] == 1 and max(d["z"]) > 4 and max(d["shift"]) > 0.5
+    assert not tm.column_difference(alt, M, shift=0.99)["differs"]      # effect size gate works
+    assert tm.column_difference(alt, M, z=1e9) is not None and not tm.column_difference(alt, M, z=1e9)["differs"]
+    rc = M[::-1, ::-1]
+    assert tm.column_difference(rc, M)["strand"] == -1 and not tm.column_difference(rc, M)["differs"]
+
+
+def test_compare_program(tmp_path, capsys):
+    """python -m tss_motif.compare: table and tsv output for a pair that the gapped cosine calls identical"""
+    from tss_motif import compare as cmp_mod
+    M = _mat(ETS); alt = M.copy(); alt[:, 0] = [2, 180, 2, 10]
+    for p, m, n in ((tmp_path / "a.pfm", M, "ETS_I"), (tmp_path / "b.pfm", alt, "ETS_II")):
+        p.write_text(">%s\n" % n + "".join("\t".join("%g" % v for v in row) + "\n" for row in m))
+    assert cmp_mod.main([str(tmp_path / "a.pfm"), str(tmp_path / "b.pfm"), "--gapped", "6"]) == 0
+    out = capsys.readouterr().out
+    assert "DIFFERENT motifs" in out and "ETS_I" in out and "gapped 6 cosine" in out
+    assert cmp_mod.main([str(tmp_path / "a.pfm"), str(tmp_path / "b.pfm"), "--tsv"]) == 0
+    tsv = capsys.readouterr().out.strip().split("\n")
+    assert tsv[0].startswith("query\ttarget\tdiffers") and tsv[1].split("\t")[2] == "yes"
+
+
+def test_match_factors_and_report(tmp_path):
+    """database names resolve to their factors (both, for a dimer experiment) and the report is one html file
+    with a card per family"""
+    from tss_motif.report import match_factors
+    assert match_factors("POU1F1_FLI1_TCGAGC40NAAT_YYIII_NMGGAARTGCATTAN_1_3") == ["POU1F1", "FLI1"]
+    assert match_factors("EHF_HT-SELEX_TGAGCA20NGA_AC_x") == ["EHF"]
+    assert match_factors("MA0060.4_NFYA") == ["NFYA"]
+    rnd = random.Random(12)
+    sig = []
+    for i in range(2500):
+        s = "".join(rnd.choice("ACGT") for _ in range(60))
+        if i % 2 == 0:
+            p = rnd.randrange(0, 50); s = s[:p] + ETS + s[p + len(ETS):]
+        sig.append(s)
+    bg = ["".join(rnd.choice("ACGT") for _ in range(60)) for _ in range(2500)]
+    fs, fb = _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", bg)
+    a = tm.autoseed(fs, fb, min_k=6, max_k=8, top_n=15, threads=2, adm=False)
+    assert a["motifs"] and all("label" in m and "family" in m and "variant" in m for m in a["motifs"])
+    assert a["summary"]["families"] >= 1
+    assert [m["label"] for m in a["motifs"]][0].endswith("a")
+    h = tm.html_report(a, title="t")
+    assert h.startswith("<!DOCTYPE html>") and "</html>" in h
+    assert h.count("class='card'") == a["summary"]["families"]
+    assert "viewBox" in h                                        # logos scale instead of being clipped
+    files = tm.write_results(a, str(tmp_path / "out" / "run"))
+    assert any(f.endswith("_report.html") for f in files)
+
+
+def test_report_width_ic():
+    """report_width="ic" adds flanking columns only while they carry information against the background"""
+    from tss_motif.autoseed import _extend_by_ic
+    w = np.full((4, 21), 250.0)
+    w[:, 5:13] = np.array([[900, 10, 10, 10, 10, 900, 900, 10], [10, 900, 900, 10, 10, 10, 10, 10],
+                           [10, 10, 10, 950, 950, 10, 10, 950], [80, 80, 80, 30, 30, 80, 80, 30]], float)
+    w[:, 4] = [700, 100, 100, 100]                               # one informative base on the left
+    q = np.full(4, 0.25)
+    m, la, ra = _extend_by_ic(w, 8, q, 16.27, 0.40)
+    assert m.shape[1] == 9 and la == -1 and ra == 0
+    m2, la2, ra2 = _extend_by_ic(w, 8, q, 16.27, 1.9)            # a stricter bits cutoff adds nothing
+    assert m2.shape[1] == 8 and la2 == 0 and ra2 == 0
+    big = w * 1000                                               # counts grow: the bits do not, so the width holds
+    m3, _, _ = _extend_by_ic(big, 8, q, 16.27, 0.40)
+    assert m3.shape[1] == 9

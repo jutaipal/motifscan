@@ -78,6 +78,16 @@ long int lm_smooth_kmer_counts(long int *****results,
     return (original_count + neighbor_average) / 2;
 }
 
+/* ADDED: shard rule for the length comparison in seed finding. The default rule is a ratio: a longer k-mer
+   wins when its excess beats the shorter one's times kmer_length_difference_cutoff (0.35). Counts fall about
+   four-fold per added base whatever the base carries, so a fixed ratio has no notion of how much of the
+   excess a non-informative position would keep (1/4) or of the sampling noise. With the shard rule the longer
+   k-mer wins only when its excess exceeds the shorter one's / 4 by z sampling deviations, which is the same
+   statistic the extension step uses. */
+static int lm_shard_len = 0;           /* 0 = ratio, 1 = shard, 2 = both rules in one counting pass */
+static double lm_shard_z = 4.0;
+void tss_seeds_set_shard_length(int on, double z) { lm_shard_len = on; lm_shard_z = z > 0 ? z : 4.0; }
+
 /* ----- copied from localmax-motif.c lines 625-664 (lm_check_kmer) ----- */
 // inline function to check if another kmer count is higher than current kmer
 static inline int lm_check_kmer(
@@ -113,6 +123,20 @@ static inline int lm_check_kmer(
     // Regular comparison for same length kmers
     if (current_kmer_length == original_kmer_length) {
         return (kmer2_incidence > kmer1_incidence);
+    }
+    if (lm_shard_len) {   /* ADDED: shard rule, one added base at a time, against Poisson noise */
+        int d = current_kmer_length - original_kmer_length;
+        double raw = lm_smooth_kmer_counts(results, file_number, compared_kmer, current_kmer_length,
+                                           current_gap_position, current_gap_length, background_subtraction);
+        double sd = sqrt(fabs(raw) + fabs(kmer1_incidence) + 1.0);
+        if (d > 0) {                                     /* longer: must beat the shorter one's sphere share */
+            double share = kmer1_incidence;
+            for (int i = 0; i < d; i++) share *= 0.25;
+            return (kmer2_incidence - share > lm_shard_z * sd);
+        }
+        double share = kmer2_incidence;                  /* shorter: the current k-mer must beat its share */
+        for (int i = 0; i < -d; i++) share *= 0.25;
+        return (kmer1_incidence - share <= lm_shard_z * sd);
     }
     // For longer kmers, divide kmer1 by cutoff
     else if (current_kmer_length > original_kmer_length) {
@@ -954,8 +978,21 @@ int tss_seeds_collect(void *hv, double threshold, double length_diff_cutoff, int
             double scale = (double)sig[total_kmers] / (double)bg[total_kmers];
             for (uint64_t kmer = 0; kmer < total_kmers; kmer++) {
                 if (!(sig[kmer] >= threshold)) continue;
-                short int lm = lm_Localmax((long int *****)h->res, 1, k, h->min_k, h->max_k, gp, gl, kmer,
-                                           length_diff_cutoff, background_correction, scale);
+                short int lm;
+                if (lm_shard_len == 2) {   /* ADDED: both length rules over the same counts, union of the two */
+                    lm_shard_len = 0;
+                    lm = lm_Localmax((long int *****)h->res, 1, k, h->min_k, h->max_k, gp, gl, kmer,
+                                     length_diff_cutoff, background_correction, scale);
+                    if (lm != 1) {
+                        lm_shard_len = 1;
+                        short int lm2 = lm_Localmax((long int *****)h->res, 1, k, h->min_k, h->max_k, gp, gl, kmer,
+                                                    length_diff_cutoff, background_correction, scale);
+                        if (lm2 == 1) lm = 1;
+                    }
+                    lm_shard_len = 2;
+                } else
+                lm = lm_Localmax((long int *****)h->res, 1, k, h->min_k, h->max_k, gp, gl, kmer,
+                                 length_diff_cutoff, background_correction, scale);
                 if (only_localmax && lm != 1) continue;
                 if (n == cap) {
                     SeedRec *nr = realloc(recs, sizeof(SeedRec) * cap * 2);

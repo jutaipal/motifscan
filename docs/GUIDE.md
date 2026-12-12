@@ -736,6 +736,60 @@ Tests: features identical to genint-PWM -keepfeatures -threshold (`tests/test_ke
 conditioning, shuffle compositions, genome windows (same chromosome, outside the read's region and `exclude`)
 and thread independence in `tests/test_quick.py`.
 
+### Telling two motifs apart (v1.6.0, the default)
+
+The duplicate filter used to be a cosine between gapped k-mer score vectors: a global shape correlation with
+no error model and no idea how many sites back each matrix. It merged motifs that differ at a few bases -
+SPI1, SPIB, EHF and ELF1 all collapse into one (pairwise cosine 0.59-0.93) - and at low counts it failed the
+opposite way, scoring two resampled replicates of one motif at 0.04.
+
+`similarity_rule="columns"` (default) aligns the two matrices and tests each aligned column:
+
+    z_j     = max_b |f1_jb - f2_jb| / sd,  sd = sqrt(f(1-f) (1/N1 + 1/N2)),  f pooled, N the column counts
+    shift_j = max_b |f1_jb - f2_jb|
+
+A column differs when `z_j >= column_z` (4.0) and `shift_j >= column_shift` (0.15); the motifs differ when
+`column_cols` (1) columns do. Subtraction against its own error, as for seeds and extension: noise cancels,
+so replicates merge at any depth, while a real difference at one base keeps two motifs apart.
+`similarity_rule="gapped"` restores the old rule.
+
+`tm.column_difference(a, b)` exposes it (counts, not frequencies: each column's sum is its site count), and
+there is a program for it:
+
+```
+python -m tss_motif.compare a.pfm b.pfm --gapped 6     # per-column table, and the old cosine for comparison
+python -m tss_motif.compare motifs.pfm --all --tsv     # one line per pair
+```
+
+### Families (v1.6.0)
+
+Keeping the variants would lengthen the list, so they are grouped: motifs that the gapped filter would have
+merged form one family, labelled `1a`, `1b`, ... Each motif carries `family`, `variant` and `label`, variants
+are ordered by database match so `a` is the family's own model, and `summary["families"]` counts them. The
+family count stays close to the old motif count (Sahu 17-18, K562 15, GM12878 13, HepG2 11), so the top-level
+list is as short as before while the variants are reported instead of discarded. Clustering is by leader, not
+transitive, or everything chains into one family.
+
+### The report (v1.6.0)
+
+`write_results` writes `<prefix>_report.html` beside the SVG and the matrices, and `tm.html_report(result)`
+returns it: one self-contained file, a front page of family head motifs linking to collapsible sections, each
+variant with its logo, seed, match and site count, then a sortable table of every motif. Family names resolve
+database names to their factors, both of them for a dimer experiment (`POU1F1_FLI1_...` reads POU1F1/FLI1),
+with the predicted TF class as a tag. The merged SVG is family-aware too, and `<prefix>_summary.tsv` now
+carries family, variant, label, site counts and fold.
+
+### Reported width (v1.6.0)
+
+`report_width="ic"` (default) lets the reported matrix run past the refined seed into the flanking columns
+build_motifs already counts (5 each side), keeping a flank column while it carries at least `report_ic` bits
+(0.40) against the background flank composition and passes the G test used by `refine="expectation"`. The G
+test alone is not enough: it grows with the number of sites, so with thousands of sites every flank column
+passed and motifs ran to the 20 bp ceiling of the counted flanks. With the bits, extension is selective -
+0.1-0.4 bases a side on average, K562's mean database match 0.575 against 0.568 at seed width, and motifs
+that are already complete (TGAGTCAT, CCGGAAGT, TGACGTCA) gain nothing. `report_width="seed"` is the old
+behaviour; `motif["reported_flanks"]` gives the bases added each side.
+
 ### Known motifs on the same sequences (v1.5.0)
 
 `autoseed(..., mode=)` chooses what is reported: `"denovo"` (default) discovery only, `"known"` no discovery

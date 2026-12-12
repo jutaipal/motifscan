@@ -138,3 +138,72 @@ def similarity_as_autoseed(value):
     """autoseed reads the program's %Lg output and treats values printed with an exponent as 0"""
     s = "%g" % value
     return 0.0 if "e" in s.lower() else float(s)
+
+
+def align_offset(query, target):
+    """ADDED: align two count matrices with bestmotif's Align_pwm -> (offset of query relative to target,
+    strand: 1 or -1), or None when the alignment fails. The matrices are registered with the C scanner, so
+    this works for any pair, not only against the database."""
+    import ctypes
+    import numpy as _np
+    from . import _lib, register_motifs, clear_motifs
+    q = _np.ascontiguousarray(query, float)
+    ids = register_motifs([("target", _np.ascontiguousarray(target, float))])
+    try:
+        w = q.shape[1]
+        st, pos = ctypes.c_int(), ctypes.c_int()
+        ps = _np.zeros(w)
+        orient = _np.zeros(4 * w)
+        rc = _lib.tss_best_match_align(q.ravel().copy(), w, ids[0], ctypes.byref(st), ctypes.byref(pos), ps,
+                                       orient)
+    finally:
+        clear_motifs()
+    return None if rc else (int(pos.value) - w, int(st.value))
+
+
+def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overlap=4):
+    """ADDED: do two motifs differ beyond sampling noise? The matrices are aligned, then each aligned column is
+    tested for a base-frequency difference that is both larger than its own sampling error and large enough to
+    matter:
+
+        z_j     = max_b |f1_jb - f2_jb| / sd,  sd = sqrt(f(1-f) (1/N1 + 1/N2)),  f pooled, N the column counts
+        shift_j = max_b |f1_jb - f2_jb|
+
+    A column counts as different when z_j >= z and shift_j >= shift; the motifs differ when at least
+    `min_columns` columns do. The difference is a subtraction against its own error, as for seeds and
+    extension, so a column that differs only by noise contributes nothing however many sites back it: two
+    noisy replicates of one motif come out the same at any depth, while a real difference at a few bases (ETS
+    class I against class II) keeps them apart, which the gapped cosine does not.
+
+    Counts are required, not frequencies: each column's own sum is the number of sites behind it.
+    Returns dict: differs, columns (how many differ), overlap, offset, strand, z (per column), shift (per
+    column), or None when the two cannot be aligned.
+    """
+    import numpy as _np
+    a = _np.asarray(query, float)
+    b = _np.asarray(target, float)
+    if a.ndim != 2 or a.shape[0] != 4 or b.ndim != 2 or b.shape[0] != 4:
+        raise ValueError("both matrices must be 4 x L (rows A C G T)")
+    r = align_offset(a, b)
+    if r is None:
+        return None
+    off, strand = r
+    aa = a[::-1, ::-1] if strand == -1 else a
+    f1 = aa / _np.clip(aa.sum(0, keepdims=True), 1e-9, None)
+    f2 = b / _np.clip(b.sum(0, keepdims=True), 1e-9, None)
+    n1, n2 = aa.sum(0), b.sum(0)
+    zs, shifts, cols = [], [], []
+    for j in range(aa.shape[1]):
+        k = j + off
+        if not (0 <= k < b.shape[1]):
+            continue
+        d = _np.abs(f1[:, j] - f2[:, k])
+        fb = (f1[:, j] * n1[j] + f2[:, k] * n2[k]) / max(n1[j] + n2[k], 1e-9)
+        sd = _np.sqrt(_np.clip(fb * (1 - fb), 1e-12, None) * (1.0 / max(n1[j], 1.0) + 1.0 / max(n2[k], 1.0)))
+        zs.append(float(_np.max(d / sd)))
+        shifts.append(float(d.max()))
+        cols.append((j, k))
+    n = sum(1 for zz, ss in zip(zs, shifts) if zz >= z and ss >= shift)
+    return {"differs": (n >= min_columns) if len(zs) >= min_overlap else True,
+            "columns": n, "overlap": len(zs), "offset": off, "strand": strand, "z": zs, "shift": shifts,
+            "pairs": cols, "too_little_overlap": len(zs) < min_overlap}

@@ -22,8 +22,9 @@ import math
 
 import numpy as np
 
-from . import _lib, _prepare_regions, _threads, _region_summary, _ERR, find_seeds, extend_seeds
-from .similarity import motif_similarity, similarity_as_autoseed
+from . import (_lib, _prepare_regions, _threads, _region_summary, _ERR, find_seeds, extend_seeds,
+               register_motifs, clear_motifs)
+from .similarity import motif_similarity, similarity_as_autoseed, column_difference
 
 _IUPAC_OK = set("ACGTRYMKWSBDHVNn")
 MAX_SEED = 20          # localmax-motif copies at most 20 characters of the seed (strncpy(seed, argv[3], 20))
@@ -547,14 +548,32 @@ def merged_svg(motifs):
     header_offset = 40
     filename_offset = logo_height + 5
     current_y = initial_offset
+    fam_gap = 24                                         # ADDED: families, if labelled (not in legacy mode)
+    indent = 40
+    labelled = any(m.get("label") for m in motifs)
+    if labelled:
+        motifs = sorted(motifs, key=lambda m: (m.get("family", 0), m.get("variant", "a")))
+        nfam = len({m.get("family") for m in motifs})
+        height = len(motifs) * group_height + initial_offset + nfam * fam_gap
+    else:
+        height = len(motifs) * group_height + initial_offset
     out = (
         '<?xml version="1.0" standalone="no"?>\n'
         '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" '
         '"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n'
         f'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" '
-        f'width="{merged_width}" height="{len(motifs) * group_height + initial_offset}">\n'
+        f'width="{merged_width}" height="{height}">\n'
     )
+    last_family = None
     for m in motifs:
+        if labelled:                                     # ADDED: a gap and a heading at each new family
+            if last_family is not None and m.get("family") != last_family:
+                current_y += fam_gap
+            if m.get("family") != last_family:
+                out += (f'  <text x="{left_margin}" y="{current_y - 6}" font-size="18" '
+                        f'font-family="{font_family}" fill="black" font-weight="bold">'
+                        f'Family {m.get("family")}</text>\n')
+            last_family = m.get("family")
         content = m["svg"] if m.get("svg") else svg_logo(m["counts"])
         content = re.sub(r'<\?xml.*?\?>', '', content, flags=re.DOTALL)
         content = re.sub(r'<!DOCTYPE.*?>', '', content, flags=re.DOTALL)
@@ -591,7 +610,11 @@ def merged_svg(motifs):
             [f"Original: {orig_seed}", f"{orig_bg} ({orig_bg_pct:.2f}%)", f"{orig_sig} ({orig_sig_pct:.2f}%)"],
             [f"Refined : {refined_seed}", f"{refined_bg} ({refined_bg_pct:.2f}%)", f"{refined_sig} ({refined_sig_pct:.2f}%)"]
         ]
-        out += f'  <g transform="translate({left_margin}, {current_y})">\n'
+        off_x = left_margin + (indent if labelled and m.get("variant", "a") != "a" else 0)
+        if labelled:                                     # ADDED: the label (1a, 1b, ...) left of the logo
+            out += (f'  <text x="{left_margin}" y="{current_y + title_offset + 40}" font-size="18" '
+                    f'font-family="{font_family}" fill="black">{m.get("label", "")}</text>\n')
+        out += f'  <g transform="translate({off_x + (30 if labelled else 0)}, {current_y})">\n'
         arrow_left = (tf_position - 1) * 20
         arrow_right = arrow_left + 6 * 20
         arrow_y = title_offset-2
@@ -696,6 +719,36 @@ def _expectation_matrix(r, g_cut):
     return out[:, 1:].tolist()
 
 
+def _extend_by_ic(wide, seed_len, q, g_cut, bits=0.25):
+    """ADDED (report_width="ic"): the reported matrix may run past the seed into the flanking columns that
+    build_motifs already counts (5 each side). A flank column is kept while it carries at least `bits` of
+    information against the background flank composition q (sum p log2 p/q) AND differs from it by a G test
+    above g_cut. The G test alone is not enough: it grows with the number of sites, so with thousands of sites
+    every flank column passes and the motif runs to the edge of what was counted; the bits are scale-free and
+    decide how much flank is real. Stops at the first column that fails, so the motif stays contiguous."""
+    w = np.asarray(wide, float)
+    n = w.shape[1]
+    lo, hi = 5, min(5 + seed_len, n)                     # the seed's own columns inside the wide matrix
+    qq = np.asarray(q, float).reshape(4, 1)
+
+    def informative(j):
+        c = w[:, j:j + 1]
+        tot = c.sum()
+        if tot <= 0:
+            return False
+        e = qq * tot
+        with np.errstate(divide="ignore", invalid="ignore"):
+            g = 2.0 * np.nansum(np.where(c > 0, c * np.log(c / e), 0.0))
+            f = c / tot
+            ic = float(np.nansum(np.where(f > 0, f * np.log2(f / qq), 0.0)))
+        return g >= g_cut and ic >= bits
+    while lo > 0 and informative(lo - 1):
+        lo -= 1
+    while hi < n and informative(hi):
+        hi += 1
+    return w[:, lo:hi], lo - 5, hi - (5 + seed_len)      # matrix, bases added left, bases added right
+
+
 def _trim(row, seed_length):
     start_trim = 5
     if seed_length > 20:
@@ -762,6 +815,51 @@ def _leash_ok(seed0, new, k):
                     ch += 1
             best = ch if best is None else min(best, ch)
     return best is not None and best <= k
+
+
+def _families(mots, cutoff, gapped=6, prefilter=0.3):
+    """ADDED: group accepted motifs into families and label them 1a, 1b, 2a ... Two motifs are in one family
+    when their gapped k-mer similarity exceeds `cutoff`, i.e. when the gapped duplicate filter would have kept
+    only one of them; the variants a, b, c follow the order they were accepted in. Families are therefore what
+    the gapped rule would have reported, and the letters are what it would have thrown away."""
+    n = len(mots)
+    cs = [np.asarray(m["counts"], float) for m in mots]
+    pre = None
+    if prefilter is not None and n > 1:
+        try:
+            ids = register_motifs([("m%d" % i, c) for i, c in enumerate(cs)])
+            S = np.zeros((n, n))
+            for i, c in enumerate(cs):
+                out = np.zeros(n)
+                _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                                np.array(ids, np.int32), n, out)
+                S[i] = out
+            clear_motifs()
+            d = np.sqrt(np.clip(np.outer(np.diag(S), np.diag(S)), 1e-9, None))
+            pre = S / d
+        except Exception:
+            pre = None
+    leaders, members = [], []                            # leader clustering: no transitive chaining, so a
+    for i in range(n):                                   # motif joins the family of the representative it is
+        best, bi = 0.0, None                             # most similar to, exactly what the gapped filter
+        for fi, li in enumerate(leaders):                # compared it against
+            if pre is not None and pre[i, li] < float(prefilter):
+                continue
+            s = similarity_as_autoseed(motif_similarity(cs[li], cs[i], gapped=gapped, only_gapped=True)["gapped"])
+            if s > cutoff and s > best:
+                best, bi = s, fi
+        if bi is None:
+            leaders.append(i); members.append([i])
+        else:
+            members[bi].append(i)
+    for mem in members:                                  # best member first, so "a" is the family's own model
+        mem.sort(key=lambda i: -(((mots[i].get("best_match") or {}).get("score") or 0.0)))
+    for fi, mem in enumerate(members, start=1):
+        for k, i in enumerate(mem):
+            mots[i]["family"] = fi
+            mots[i]["variant"] = chr(ord("a") + k) if k < 26 else "z%d" % (k - 24)
+            mots[i]["label"] = "%d%s" % (fi, mots[i]["variant"])
+    return len(leaders)
 
 
 def _restrict(current, new, mode):
@@ -1044,7 +1142,9 @@ def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, le
 
 def write_results(result, prefix):
     """ADDED: write an autoseed result: prefix_pwm.svg, prefix_adm.svg, one .pfm per PWM motif and one .adm per
-    ADM motif (names as motif["name"], prefixed), prefix_summary.tsv. Returns the list of files written."""
+    ADM motif (names as motif["name"], prefixed by the family label when there is one, so the files, the table
+    and the figure agree), prefix_summary.tsv with family, variant, label, site counts and fold. Returns the
+    list of files written."""
     import os as _os
     files = []
 
@@ -1059,11 +1159,22 @@ def write_results(result, prefix):
         w(prefix + "_pwm.svg", result["merged_svg"])
     if result.get("adm_svg"):
         w(prefix + "_adm.svg", result["adm_svg"])
-    lines = ["type\tname\toriginal_seed\trefined_seed\tbest_match\tsimilarity\tadm_better\tnote"]
+    if result.get("motifs"):                             # ADDED: the HTML report
+        from .report import html_report
+        w(prefix + "_report.html", html_report(result, title=_os.path.basename(prefix) or "autoseed"))
+    lines = ["type\tlabel\tfamily\tvariant\tname\toriginal_seed\trefined_seed\tsites_signal\t"
+             "sites_background\tfold\tbest_match\tsimilarity\tadm_better\tnote"]
     for m in result.get("motifs", []):
-        w("%s_%s" % (prefix, m["name"]), "".join("\t".join("%.0f" % v for v in row) + "\n" for row in m["counts"]))
+        nm = m["name"] if not m.get("label") else "%s_%s" % (m["label"], m["name"])   # ADDED: label in the name
+        w("%s_%s" % (prefix, nm), "".join("\t".join("%.0f" % v for v in row) + "\n" for row in m["counts"]))
         bm = m.get("best_match") or {}
-        lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t\t" % (m["name"], m["original_seed"], m["refined_seed"],
+        rc = m.get("refined_counts") or {}
+        sig, bgc = rc.get("signal", 0), rc.get("background", 0)
+        fold = (sig / bgc) if bgc else float("nan")
+        lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t" % (
+                     m.get("label", ""), m.get("family", ""), m.get("variant", ""), nm,
+                     m["original_seed"], m["refined_seed"], sig, bgc,
+                     "%.2f" % fold if fold == fold else "",
                      "NO MATCH" if bm.get("no_match") else bm.get("best", ""),
                      "%.3f" % bm["score"] if bm.get("score") is not None else ""))
     from .generate import write_adm
@@ -1087,7 +1198,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0,
              adm=True, adm_loop="refine", adm_one_per_read=False, adm_sims=200, adm_alpha=0.01, adm_outside=0,
              rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
-             known=False, known_frac=0.85, known_top=50, mode="denovo"):
+             known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
+             similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
+             column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1099,16 +1212,46 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        excess / 4^added bases (the share a non-informative position would keep); an extension must exceed the
        seed by z x Poisson sd; the best-scoring local maximum is kept. True: incremental-excess rule; False:
        seedextender's rule (the most-signal local maximum; used with legacy=True);
+    length_rule how k-mers of different length are compared when seeds are found (see find_seeds): "ratio"
+                (default), "shard", or "both" - the two passes merged, so the high-count short seeds of the
+                ratio rule are kept and the long, low-count seeds the shard rule finds are added.
     mode        "denovo" (default): discovery only; "known": no discovery, only the enrichment of known
                 motifs on these same sequences; "both": discovery, then the known table with the de novo
                 motif that matches each known one (giving `known=` sets mode to "both" by itself).
     known       True = the whole database, or motif names / indices, or your own matrices or a file of them
                 (see known_motifs); known_frac is the match cutoff, known_top the number reported.
 
+    similarity_gapped (6, as motifsimilarity gapped 6): the gapped k-mer length of the duplicate filter -
+       two halves of half that many bases, with every gap. 8 separates a long motif from a short one sharing a
+       stretch far better, and costs about 20x more per pair, which the prefilter below largely pays for.
+    report_width "ic" (default from v1.6.0): the reported matrix runs on from the refined seed into the
+       flanking columns build_motifs already counts (5 each side) while they carry at least `report_ic` bits
+       against the background flank composition (0.40) and differ from it by a G test above refine_g, so a
+       motif wider than its seed is reported at its real width - a couple of bases, not the whole flank, since
+       the bits do not grow with the number of sites. motif["reported_flanks"] gives the bases added each side.
+    similarity_rule "columns" (default from v1.6.0): a candidate is the same motif as an accepted one unless
+       `column_cols` aligned
+       columns differ by at least `column_z` standard errors (multinomial, from both column counts) AND at
+       least `column_shift` in base frequency - noise-free by construction, and it keeps motifs that differ at
+       a few bases (ETS class I against class II) which the cosine merges. The variants it keeps are grouped
+       into families (see below), so the top-level list stays as short as the cosine's. "gapped": the previous
+       rule, a duplicate when the gapped k-mer cosine exceeds similarity_cutoff.
+    similarity_prefilter (0.3; None = off): pairs are first scored with bestmotif's Align_pwm (normalised by
+       the two self-scores), 0.002 ms a pair against 3.5 ms for gapped 6, and only pairs at or above this
+       score get the gapped score; the rest count as not similar. Calibrated on 899 within-dataset pairs of 85
+       motifs: every pair the gapped score called similar scored at least 0.553, so 0.3 keeps a wide margin
+       and skipped about 78% of the pairs.
+
     3. refinement: PWM from all sites within `mismatches` of the seed (build_motifs) -> IUPAC consensus
        (8-20 bits) -> new seed, until the seed repeats (at most max_iterations + 1 rounds);
        refine_loop="single" (default; not with legacy=True): the extended seed is kept (one PWM build, no
        seed change, so no jumps between binding modes; rescue_jumps is not needed); "full": the loop above;
+       "augment": the single build for every seed, then the loop only for the seeds it gave no motif for, so a
+       seed that converged on its own keeps its unmoved, more specific model and jumps are possible only for
+       the rest; "union": the loop for every seed as well, so one seed can yield two models (an unmoved one and
+       a refined one) and the similarity filter decides - the only setting that reaches a motif whose seed must
+       move to another local maximum, such as CTCF, at the cost of more jumps and roughly twice the refinement
+       time;
        refine="expectation" (default; not with legacy=True): each column is first tested against the base
        composition expected from the background matches' flanks (G-test on corrected counts in site units,
        3 df, G >= refine_g, default p = 0.001); columns that do not differ become N, the others are scored as
@@ -1126,6 +1269,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        (SELEX, STARR-seq); "flanks" also weights the 5 flanking bases each side (noisier); "local": the
        model of each site's own region blended with the background model (local_prior = 200 dinucleotides);
        dinucleotide_table: 4 x 4 counts for the model instead of the background (MotifSource.build).
+    Every accepted motif carries "family" (1, 2, ...), "variant" ("a", "b", ...) and "label" ("1a"): motifs
+    that the gapped duplicate filter would have merged form one family, so with similarity_rule="columns" the
+    variants it keeps are labelled rather than lost, and summary["families"] counts the families. Families are
+    numbered in acceptance order and the variants within one are ordered by database match, so "a" is the
+    family's own model and the letters after it are the variants that differ from it at a few bases.
+
     best_match: each accepted motif is matched to the motif database (best_motif; True = gapped 8, or a
        dict of best_motif options, False = off): motif["best_match"], motif["alignment_svg"]; the merged SVG
        shows the best match under each motif's table (not with legacy=True); similarity below
@@ -1184,8 +1333,14 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         known = True                                     # mode="known"/"both" without known=: whole database
     if conditional not in (True, False, "shard"):
         raise ValueError('conditional must be "shard", True or False')
-    if refine_loop not in ("full", "single"):
-        raise ValueError('refine_loop must be "single" or "full"')
+    if length_rule not in ("ratio", "shard", "both"):
+        raise ValueError('length_rule must be "ratio", "shard" or "both"')
+    if similarity_rule not in ("gapped", "columns"):
+        raise ValueError('similarity_rule must be "gapped" or "columns"')
+    if similarity_gapped is not None and not 2 <= int(similarity_gapped) <= 10:
+        raise ValueError("similarity_gapped must be within 2..10")
+    if refine_loop not in ("full", "single", "augment", "union"):
+        raise ValueError('refine_loop must be "single", "full", "augment" or "union"')
     if legacy:
         refine_loop = "full"
     if adm_loop not in ("refine", "dedup"):
@@ -1217,8 +1372,10 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 "known": k, "summary": dict(k["summary"], mode="known")}
 
     # 1. seeds (autoseed: grep Localmax | sort -n -r -k5 | head -n top_n+1, then stable sort by signal, top_n)
-    fs = find_seeds(signal, background, min_k, max_k, count_threshold, length_cutoff, non_acgt=nacgt,
-                    sort=None, threads=nth, _legacy_scale=legacy, **reg)
+    _fs = lambda rule: find_seeds(signal, background, min_k, max_k, count_threshold, length_cutoff,
+                                  non_acgt=nacgt, length_rule=rule, z=z, sort=None, threads=nth,
+                                  _legacy_scale=legacy, **reg)
+    fs = _fs(length_rule)                                # "both" applies the two rules to the same counts
     s = fs["seeds"]
     order = sorted(range(len(s["kmer"])), key=lambda i: s["kmer"][i].encode(), reverse=True)
     if seed_sort == "signal":
@@ -1248,6 +1405,56 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     log("Found %d extended seeds" % len(ext_seeds))
     # 3. refinement
     motifs, rejected, accepted = [], [], [np.asarray(e, dtype=float) for e in (existing or [])]
+    # ADDED: duplicate filter. The gapped score costs 3.5 ms a pair at gapped 6 and 81 ms at gapped 8, so pairs
+    # are first ranked by bestmotif's Align_pwm score (0.002 ms a pair, the prefilter best_motif uses),
+    # normalised by the two self-scores. Calibration over 899 within-dataset pairs of 85 motifs: every pair the
+    # gapped score calls similar scored at least 0.553, so a cutoff of 0.3 skips about 78% of the pairs and
+    # missed none. similarity_prefilter=None computes the gapped score for every pair, as before.
+    acc_self = []
+
+    def _align_self(c):
+        ids = register_motifs([("self", c)])
+        out = np.zeros(1)
+        _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                        np.array(ids, np.int32), 1, out)
+        clear_motifs()
+        return float(out[0])
+
+    def _align_to_accepted(c):
+        ids = register_motifs([("a%d" % i, a) for i, a in enumerate(accepted)] + [("q", c)])
+        out = np.zeros(len(ids))
+        _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                        np.array(ids, np.int32), len(ids), out)
+        clear_motifs()
+        qs = out[-1]
+        return [out[i] / math.sqrt(max(acc_self[i] * qs, 1e-9)) for i in range(len(accepted))]
+
+    def _column_same(c, a):
+        """ADDED: the same motif? See similarity.column_difference: no aligned column differs beyond its own
+        sampling error by enough to matter."""
+        d = column_difference(c, a, z=column_z, shift=column_shift, min_columns=column_cols)
+        return bool(d) and not d["differs"]
+
+    def sims(c, gapped=None):
+        """similarity of c to every accepted motif, prefiltered"""
+        g = int(similarity_gapped if gapped is None else gapped)
+        if not accepted:
+            return []
+        if similarity_rule == "columns":                 # ADDED: 1 = the same motif, 0 = a different one
+            return [1.0 if _column_same(c, a) else 0.0 for a in accepted]
+        pre = None
+        if similarity_prefilter is not None and len(acc_self) == len(accepted):
+            try:
+                pre = _align_to_accepted(c)
+            except Exception:                            # never let the prefilter decide by failing
+                pre = None
+        out = []
+        for i, a in enumerate(accepted):
+            if pre is not None and pre[i] < float(similarity_prefilter):
+                out.append(0.0); continue
+            out.append(similarity_as_autoseed(motif_similarity(a, c, gapped=g, fix_zero_columns=not legacy,
+                                                               only_gapped=True)["gapped"]))
+        return out
     with MotifSource(signal, background, 8, nacgt, _legacy=legacy, **reg) as src:
         cache = {}
 
@@ -1313,7 +1520,27 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 nw, fl = final_seed(s_)
                 zs[i_] = float(cache[nw[:MAX_SEED]][col]) if (nw and not fl and run([nw])) else float("-inf")
             order_idx.sort(key=lambda x: -zs[x[0]])
-        for idx, seed0 in order_idx:
+        def _todo():                                     # ADDED: "augment" = the single build for every seed,
+            two = refine_loop in ("augment", "union")    # then the loop for the seeds it gave no motif for;
+            first = "single" if two else refine_loop     # "union" = the loop for every seed, whether or not the
+            for i_, s_ in order_idx:                     # single build already gave one (a seed can then yield
+                yield i_, s_, first                      # two models, the similarity filter deciding)
+            if not two:
+                return
+            if refine_loop == "union":
+                log("Union: refining all %d seeds again with the loop" % len(order_idx))
+                for i_, s_ in order_idx:
+                    yield i_, s_, "full"
+                return
+            done = {m["original_seed"] for m in motifs}
+            retry = [(i_, s_) for i_, s_ in order_idx if s_ not in done]
+            if retry:
+                log("Augment: %d of %d seeds gave no motif from the single build, refining those with the "
+                    "loop" % (len(retry), len(order_idx)))
+            for i_, s_ in retry:
+                yield i_, s_, "full"
+
+        for idx, seed0, rule in _todo():
             hist = history if legacy else []
             seed_counts = shared_counts if legacy else {}
             seed_counts[seed0] = run([seed0])[0][2]
@@ -1323,7 +1550,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 pr, new, sc = run([current])[0]
                 if new and not _leash_ok(seed0, new, leash):     # ADDED: leash: the original seed's core stays
                     new = current
-                new = _restrict(current, new, refine_loop)           # ADDED: refine_loop
+                new = _restrict(current, new, rule)                  # ADDED: refine_loop
                 seed_counts[new] = sc
                 path.append(new)
                 if it == max_iterations:
@@ -1366,16 +1593,28 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             trimmed = [_trim(row, len(new)) for row in final]
             counts = np.array([[float(v) for v in row] for row in trimmed])
             wide = np.array([[float(v) for v in row] for row in final])
-            sim = [similarity_as_autoseed(motif_similarity(a, counts, gapped=6, fix_zero_columns=not legacy, only_gapped=True)["gapped"])
-                   for a in accepted]
+            added = (0, 0)
+            if report_width == "ic" and not legacy:      # ADDED: report past the seed where the flanks carry
+                rr = cache[new[:MAX_SEED]][2] if new[:MAX_SEED] in cache else None   # information
+                bq = None
+                if isinstance(rr, dict) and rr.get("background_counts") is not None:
+                    b = np.asarray(rr["background_counts"], float)
+                    fl = np.concatenate([b[:, :5], b[:, -5:]], axis=1).sum(axis=1)
+                    if fl.sum() > 0:
+                        bq = (fl + 1) / (fl.sum() + 4)
+                if bq is None:
+                    fl = np.concatenate([wide[:, :5], wide[:, -5:]], axis=1).sum(axis=1)
+                    bq = (fl + 1) / (fl.sum() + 4) if fl.sum() > 0 else np.full(4, 0.25)
+                counts, la, ra = _extend_by_ic(wide, len(new), bq, refine_g, report_ic)
+                added = (-la, ra)
+            sim = sims(counts)                       # ADDED: align prefilter, then the gapped score
             rescued = None
-            if any(v > similarity_cutoff for v in sim) and expect and rescue_jumps and refine_loop == "full":  # ADDED
+            if any(v > similarity_cutoff for v in sim) and expect and rescue_jumps and rule == "full":  # ADDED
                 def _cnt(sd):
                     return np.array([[float(v) for v in row] for row in (_trim(rr, len(sd)) for rr in run([sd])[0][0])])
 
                 def _sim(cn):
-                    return any(similarity_as_autoseed(motif_similarity(a, cn, gapped=6, only_gapped=True)["gapped"]) > similarity_cutoff
-                               for a in accepted)
+                    return any(v > similarity_cutoff for v in sims(cn))
 
                 def _enr(sd):
                     run([sd])
@@ -1398,8 +1637,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 log("Seed %s REJECTED due to similarity" % seed0)
                 continue
             accepted.append(counts)
+            if similarity_prefilter is not None:
+                acc_self.append(_align_self(counts))     # ADDED: for the normalised align prefilter
             name = "refined_model_%d_for_seed_%s.pfm" % (idx, seed0)
             m = {"name": name, "index": idx, "original_seed": seed0, "refined_seed": new, "counts": counts,
+                 "reported_flanks": added,
                  "wide_counts": wide, "tf": predict_tf(counts), "original_counts": seed_counts[seed0],
                  "refined_counts": seed_counts[new], "iterations": path,
                  "rescued": rescued[1] if rescued else None}
@@ -1413,7 +1655,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 m["best_match"]["no_match"] = not bm["score"] >= min_similarity      # shown as NO MATCH
                 m["alignment_svg"] = bm.get("svg")
             motifs.append(m)
-            log("Seed %s -> %s ACCEPTED" % (seed0, new))
+            log("Seed %s -> %s ACCEPTED%s" % (seed0, new, " (loop)" if rule == "full" and
+                                              refine_loop == "augment" else ""))
         adm_res = None
         if adm and not legacy:                              # ADDED: separate ADM track
             adm_res = _adm_track(src, ext_seeds, adm_loop, (adm_one_per_read, adm_outside), pwm_end, run, excess, cache, refine_g,
@@ -1429,6 +1672,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                "dinucleotide_correction": dinuc,
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"]}
+    if motifs and not legacy:                            # ADDED: families, labelled 1a, 1b, ...
+        nfam = _families(motifs, similarity_cutoff, similarity_gapped or 6, similarity_prefilter)
+        summary["families"] = nfam
+        log("Families: %d for %d motifs (%s)" % (nfam, len(motifs),
+            ", ".join("%s %s" % (m["label"], m["refined_seed"]) for m in motifs[:6]) + (" ..." if len(motifs) > 6 else "")))
     out = {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
            "seeds": seeds, "extensions": b, "summary": summary}
     if mode == "both":                                   # ADDED: the same sequences, scanned for known motifs

@@ -19,7 +19,7 @@ __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE",
            "attribution_motifs", "attribution_regions", "load_attributions",
            "known_motifs", "KNOWN_DTYPE", "log_odds", "pwm_filters", "max_scores",
-           "register_motifs", "clear_motifs"]
+           "register_motifs", "clear_motifs", "html_report", "compare_motifs", "column_difference", "align_offset"]
 
 
 def _load():
@@ -71,6 +71,8 @@ _lib.tss_seeds_array.argtypes = [_vp, ctypes.c_int, ctypes.c_int, ctypes.c_int, 
 _lib.tss_seeds_count.restype = ctypes.c_int
 _lib.tss_seeds_count.argtypes = [_vp, ctypes.c_int, _cp, ctypes.c_int, ctypes.c_int, _long] + _REG_ARGS
 _lib.tss_seeds_collect.restype = ctypes.c_int
+_lib.tss_seeds_set_shard_length.argtypes = [ctypes.c_int, ctypes.c_double]
+_lib.tss_seeds_set_shard_length.restype = None
 _lib.tss_seeds_collect.argtypes = [_vp, ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.c_int,
                                    ctypes.POINTER(_vp), ctypes.POINTER(_sz)]
 _lib.tss_seeds_set_legacy_scale.argtypes = [ctypes.c_int]
@@ -683,8 +685,20 @@ def markov_expected_both_strands(k, gap_position, gap_length, pi, T):
 def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, length_cutoff=0.35,
                markov_order=None, signal_regions=None, background_regions=None, exclude=None,
                background_exclude=None, pad=0, summit=None, non_acgt="split", smooth=False, background_correction=True, sort="signal",
-               top=None, all_kmers=False, threads=None, max_memory_gb=8.0, _legacy_scale=False):
+               top=None, all_kmers=False, threads=None, max_memory_gb=8.0, _legacy_scale=False,
+               length_rule="ratio", z=4.0):
     """Local maximum k-mers (seeds) enriched in signal over background, as localmax-motif.
+
+    length_rule   how k-mers of different length are compared in the local-maximum test.
+                  "ratio" (default, as localmax-motif): a longer k-mer wins when its excess beats the shorter
+                  one's times length_cutoff (0.35).
+                  "shard": a longer k-mer wins only when its excess exceeds the shorter one's / 4 - what a
+                  non-informative added position would keep - by `z` sampling deviations, the statistic the
+                  extension step uses, so a specific long seed is not beaten by the four-fold count drop;
+                  length_cutoff is then unused.
+                  "both": a k-mer is a local maximum if either rule says so - the two rules are applied to the
+                  same count tables, so this costs one counting pass, not two. Keeps the short, high-count
+                  seeds of the ratio rule and adds the long, low-count ones the shard rule finds.
 
     signal, background  sequence files: FASTA or one sequence per line, plain or .gz
     min_k, max_k        k-mer lengths; gapped k-mers (gaps 1-10 at the centre) are included (max_k + 10 <= 32)
@@ -755,6 +769,9 @@ def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, l
         _lib.tss_seeds_set_legacy_scale(int(bool(_legacy_scale)))
         op, on = _vp(), _sz()
         bc = 0 if not background_correction else (2 if smooth else 1)
+        if length_rule not in ("ratio", "shard", "both"):
+            raise ValueError('length_rule must be "ratio", "shard" or "both"')
+        _lib.tss_seeds_set_shard_length({"ratio": 0, "shard": 1, "both": 2}[length_rule], float(z))
         rc = _lib.tss_seeds_collect(h, float(count_threshold), float(length_cutoff), bc, int(not all_kmers),
                                     ctypes.byref(op), ctypes.byref(on))
         _lib.tss_seeds_set_legacy_scale(0)
@@ -959,7 +976,7 @@ def get_soft_mask():
     return _SOFT_MASK[0]
 
 
-from .similarity import motif_similarity                                    # noqa: E402
+from .similarity import motif_similarity, column_difference, align_offset   # noqa: E402
 from .autoseed import (MotifSource, build_motifs, autoseed, predict_tf, svg_logo, merged_svg,  # noqa: E402
                        adm_from_counts, adm_svg, write_results)
 from .generate import (fit_generative_model, generate_sequences, compare_sequences, read_sequences,  # noqa: E402
@@ -969,3 +986,5 @@ from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_sv
 from .attribution import attribution_motifs, attribution_regions, load_attributions   # noqa: E402
 from .known import known_motifs, KNOWN_DTYPE                                # noqa: E402
 from .filters import log_odds, pwm_filters, max_scores                      # noqa: E402
+from .report import html_report                                             # noqa: E402
+from .compare import compare as compare_motifs                              # noqa: E402

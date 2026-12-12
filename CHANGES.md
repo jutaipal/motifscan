@@ -1,5 +1,36 @@
 # Changes
 
+## v1.6.0 (2026-12-12)
+
+### Fixed
+- Crash: the indices `register_motifs` returns (v1.5.0) made `best_motif`'s C functions read past the end of
+  the motif database and segfault - `bestmatch.c` indexed `INLINED_MOTIFS[sel[i]]` unchecked in five places,
+  including the public `tss_motif_db_name/width/matrix`, and `tss_best_match_align` rejected any index past
+  the database. All now go through a bounds-checked accessor, so out-of-range indices return an error and
+  registered matrices work in `best_motif` and the aligner as well as the scanner.
+
+### New
+- `similarity_rule="columns"` (default): two motifs are the same unless an aligned column differs by at least
+  `column_z` (4.0) standard errors AND `column_shift` (0.15) in base frequency. Replicates merge at any depth
+  where the gapped cosine fails below 0.05 at low counts, and ETS factors the cosine merged (SPI1, SPIB, EHF,
+  ELF1 at 0.59-0.93) are kept apart. `tm.column_difference`, `tm.align_offset`.
+- Families: the variants are grouped and labelled 1a, 1b, ... (`family`, `variant`, `label`,
+  `summary["families"]`), so the top-level list stays as short as before. Sahu 42 motifs in 17 families,
+  matched 18 against 12 for the old rule; four datasets together 52 matched against 40.
+- `python -m tss_motif.compare`: a program for the column statistic, per-column table or `--tsv`, `--all` for
+  every pair in a file, `--gapped N` to show the old cosine beside it.
+- `tm.html_report(result)`, written by `write_results` as `<prefix>_report.html`: one self-contained file with
+  a front page of family head motifs, collapsible families and a sortable table. Family names resolve both
+  factors of a dimer experiment and carry the predicted TF class. The merged SVG is family-aware, logos carry
+  a viewBox so wide motifs are not clipped, `<prefix>_summary.tsv` gains family, variant, label, sites, fold,
+  and each .pfm is named by its label.
+- `report_width="ic"` (default, `report_ic=0.40`): the reported matrix extends past the seed while the flank
+  columns carry information against the background flank composition - a couple of bases, not the whole
+  flank, since the bits do not grow with the site count.
+- `similarity_prefilter` (0.3): pairs are ranked by Align_pwm (0.002 ms a pair) before the gapped score
+  (3.5 ms); calibrated on 899 pairs, it skipped 78% of them and missed no duplicate.
+- Tests: 34.
+
 ## v1.5.0 (2026-12-10)
 
 ### New
