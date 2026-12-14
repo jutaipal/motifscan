@@ -174,16 +174,20 @@ def html_report(result, title="autoseed", subtitle=None):
     o.append("<h1 style='font-size:15px;margin:22px 0 0'>All motifs</h1><table><thead><tr>"
              "<th>label</th><th>seed</th><th class='num'>width</th><th class='num'>sites</th>"
              "<th class='num'>background</th><th class='num'>fold</th><th>best match</th>"
-             "<th class='num'>similarity</th></tr></thead><tbody>")
+             "<th>motif class</th><th class='num'>similarity</th></tr></thead><tbody>")
     for m in mots:
         bmm = m.get("best_match") or {}
         rc = m.get("refined_counts") or {}
         sig, bgc = rc.get("signal", 0), rc.get("background", 0)
+        cls = "" if bmm.get("no_match") else (bmm.get("class") or "")    # ADDED: class of the matched entry
+        cls_f = ", ".join(match_factors(cls)) if cls else ""
         o.append("<tr><td>%s</td><td class='seed'>%s</td><td class='num'>%d</td><td class='num'>%s</td>"
-                 "<td class='num'>%s</td><td class='num'>%s</td><td>%s</td><td class='num'>%s</td></tr>" % (
+                 "<td class='num'>%s</td><td class='num'>%s</td><td>%s</td><td>%s</td>"
+                 "<td class='num'>%s</td></tr>" % (
                      _html.escape(m.get("label", "")), _html.escape(m.get("refined_seed", "")),
                      len(m.get("refined_seed") or ""), sig, bgc, _fmt((sig / bgc) if bgc else None),
                      _html.escape((bmm.get("best") or "") + (" (no match)" if bmm.get("no_match") else "")),
+                     _html.escape(cls_f if cls_f and cls != bmm.get("best") else ("own class" if cls else "")),
                      _fmt(bmm.get("score"), 3)))
     o.append("</tbody></table>")
     if summ:

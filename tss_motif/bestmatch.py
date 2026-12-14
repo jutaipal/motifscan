@@ -7,6 +7,7 @@ for contamination by constant sequences (Widom 601, sequencing primers, user seq
 to the best motif (bestmotif's Align_pwm) for an SVG like bestmotif's alignment SVG.
 """
 import ctypes
+import os
 import numpy as np
 from numpy.ctypeslib import ndpointer
 
@@ -26,6 +27,7 @@ _lib.tss_best_match_align.argtypes = [_f64, ctypes.c_int, ctypes.c_int, ctypes.P
 _lib.tss_best_match_alignscores.restype = ctypes.c_int
 _lib.tss_best_match_alignscores.argtypes = [_f64, ctypes.c_int, _i32, ctypes.c_int, _f64]
 _lib.tss_motif_db_count.restype = ctypes.c_int
+_CLASSES = None                                 # ADDED: lazy {entry -> class} table
 _lib.tss_motifs_total_count.argtypes = []
 _lib.tss_motifs_total_count.restype = ctypes.c_int
 _lib.tss_motif_db_name.restype = ctypes.c_char_p
@@ -47,6 +49,34 @@ CONTAMINANTS = [
     ("ForwardPrimer", "CCCTACACGACGCTCTTCCGATCT"),
     ("ReversePrimer", "AGATCGGAAGAGCACACGTCTG")]
 BESTMOTIF_VERSION = "spacek40 v0.200 DEC 19 2018"
+
+
+def motif_classes():
+    """ADDED: {entry name -> class name} for the inlined database. A class is a group of entries that the
+    noise-aware column statistic cannot tell apart once a stringency difference is removed, matched over the
+    informative extent of both motifs; the class is named after its representative, preferring a monomeric
+    human entry. ETS paralogs (ELK1, ELK3, ERG, ETV1, ETV4, ETV5, GABPA) share a class; SPI1, GATA1 and CTCF
+    are classes of their own. 1503 classes over 1987 entries."""
+    global _CLASSES
+    if _CLASSES is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "motif_classes.tsv")
+        d = {}
+        try:
+            with open(path) as f:
+                next(f, None)
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) == 2:
+                        d[parts[0]] = parts[1]
+        except OSError:
+            d = {}
+        _CLASSES = d
+    return _CLASSES
+
+
+def motif_class(name):
+    """ADDED: the class a database entry belongs to, or the entry itself when it has none."""
+    return motif_classes().get(name, name)
 
 
 def motif_database():

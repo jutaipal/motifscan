@@ -137,7 +137,7 @@ _ERR = {-1: "out of memory", -2: "invalid arguments", -3: "motif index out of ra
         -6: "FASTA record longer than 4,294,967,295 bases", -10: "cannot open FASTA file"}
 
 
-__version__ = "1.7.0"                                 # ADDED: stamped into written .svg files
+__version__ = "1.8.0"                                 # ADDED: stamped into written .svg files
 
 
 def motif_names():

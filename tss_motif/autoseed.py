@@ -837,6 +837,34 @@ def _ic_blocks(m, bits=0.5, gap=3):
     return n, int(idx[-1] - idx[0] + 1)
 
 
+def _column_consistent_match(counts, top, margin=0.98, z=4.0, shift=0.25, normalise=True):
+    """ADDED: among the database entries scoring at least margin x the best gapped-cosine score (a near-tie,
+    2 per cent by default - a looser margin trades a clearly better match for a marginally cleaner one), the one whose
+    matrix differs from the query in the fewest columns by the noise-aware column statistic, with a stringency
+    difference removed first. The cosine ranks by overall k-mer agreement, which separates near-ties badly: two
+    entries a per cent apart in score can differ at one base or at five. Ties keep the higher cosine. Returns
+    (name, score, columns) or None."""
+    from .bestmatch import motif_db_matrix
+    from .similarity import column_difference
+    if not top:
+        return None
+    floor = float(top[0][1]) * float(margin)
+    best = None
+    for name, score in top:
+        if float(score) < floor:
+            break
+        try:
+            d = column_difference(counts, motif_db_matrix(name), z=z, shift=shift, normalise=normalise)
+        except Exception:
+            continue
+        if d is None or d.get("too_little_overlap"):
+            continue
+        key = (int(d["columns"]), -float(score))
+        if best is None or key < best[0]:
+            best = (key, name, float(score), int(d["columns"]))
+    return (best[1], best[2], best[3]) if best else None
+
+
 def _width_consistent_match(counts, top, margin=0.9):
     """ADDED: the best database entry whose number of informative blocks fits the query, among entries scoring
     at least margin x the best score. A monomer-sized query (one informative block) then takes the best
@@ -1249,7 +1277,10 @@ def _svg_stamp(svg, result):
 def write_results(result, prefix):
     """ADDED: write an autoseed result: prefix_pwm.svg, prefix_adm.svg, one .pfm per PWM motif and one .adm per
     ADM motif (names as motif["name"], prefixed by the family label when there is one, so the files, the table
-    and the figure agree), prefix_summary.tsv with family, variant, label, site counts and fold. Returns the
+    and the figure agree), prefix_summary.tsv with family, variant, label, site counts, fold, the matched
+    database entry and its motif class (entries the column statistic cannot tell apart once a stringency
+    difference is removed: ELK1, ERG, ETV1 and the other class I ETS factors share one, SPI1 has its own), and
+    the
     list of files written."""
     import os as _os
     files = []
@@ -1269,7 +1300,7 @@ def write_results(result, prefix):
         from .report import html_report
         w(prefix + "_report.html", html_report(result, title=_os.path.basename(prefix) or "autoseed"))
     lines = ["type\tlabel\tfamily\tvariant\tname\toriginal_seed\trefined_seed\tsites_signal\t"
-             "sites_background\tfold\tbest_match\tsimilarity\tadm_better\tnote"]
+             "sites_background\tfold\tbest_match\tmotif_class\tsimilarity\tadm_better\tnote"]
     for m in result.get("motifs", []):
         nm = m["name"] if not m.get("label") else "%s_%s" % (m["label"], m["name"])   # ADDED: label in the name
         w("%s_%s" % (prefix, nm), "".join("\t".join("%.0f" % v for v in row) + "\n" for row in m["counts"]))
@@ -1277,11 +1308,12 @@ def write_results(result, prefix):
         rc = m.get("refined_counts") or {}
         sig, bgc = rc.get("signal", 0), rc.get("background", 0)
         fold = (sig / bgc) if bgc else float("nan")
-        lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t" % (
+        lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t" % (
                      m.get("label", ""), m.get("family", ""), m.get("variant", ""), nm,
                      m["original_seed"], m["refined_seed"], sig, bgc,
                      "%.2f" % fold if fold == fold else "",
                      "NO MATCH" if bm.get("no_match") else bm.get("best", ""),
+                     "" if bm.get("no_match") else bm.get("class", ""),   # ADDED: class of the matched entry
                      "%.3f" % bm["score"] if bm.get("score") is not None else ""))
     from .generate import write_adm
     for m in result.get("adm_motifs", []):
@@ -1307,7 +1339,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
-             match_width=True):
+             match_width=True, match_columns=True, column_normalise=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1384,6 +1416,15 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     numbered in acceptance order and the variants within one are ordered by database match, so "a" is the
     family's own model and the letters after it are the variants that differ from it at a few bases.
 
+    match_columns (ADDED, default True): among the database entries within 2 per cent of the best cosine score,
+        report the one that differs from the motif in the fewest columns by the column statistic, which
+        separates near-ties the cosine cannot; the count is kept as best_match["differing_columns"]. The margin
+        is deliberately tight: at 10 per cent the column count starts trading a clearly better match for a
+        marginally cleaner one.
+    column_normalise (ADDED, default True): fit and remove one sharpening exponent per pair before the column
+        test, so the same motif measured at a different selection stringency - sharper, higher information
+        content, same preference - is not called different. Affects deduplication, family grouping and
+        identification.
     match_width (ADDED, default True): report the best database entry whose informative width fits the query -
         a query with one informative block takes the best single-block (monomer) entry, so a CAP-SELEX dimer
         whose matching half scores a fraction higher is not reported as the match; the unconstrained best is
@@ -1552,7 +1593,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     def _column_same(c, a):
         """ADDED: the same motif? See similarity.column_difference: no aligned column differs beyond its own
         sampling error by enough to matter."""
-        d = column_difference(c, a, z=column_z, shift=column_shift, min_columns=column_cols)
+        d = column_difference(c, a, z=column_z, shift=column_shift, min_columns=column_cols,
+                              normalise=column_normalise)     # ADDED: ignore a stringency difference
         return bool(d) and not d["differs"]
 
     def sims(c, gapped=None):
@@ -1779,6 +1821,23 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                         m["best_match"]["best_any"] = bm["best"]
                         m["best_match"]["score_any"] = bm["score"]
                         m["best_match"]["best"], m["best_match"]["score"] = pick
+                if match_columns and bm.get("top"):      # ADDED: identify by the column statistic among near-ties
+                    from .bestmatch import motif_db_matrix as _dbm
+                    cand = bm["top"]
+                    if match_width:
+                        qn = _ic_blocks(counts)[0]
+                        keep = [(n, s) for n, s in cand if _ic_blocks(_dbm(n))[0] <= qn]
+                        cand = keep or cand
+                    cpick = _column_consistent_match(counts, cand, z=column_z, shift=column_shift,
+                                                     normalise=column_normalise)
+                    if cpick:
+                        if cpick[0] != m["best_match"]["best"]:
+                            m["best_match"].setdefault("best_any", bm["best"])
+                            m["best_match"].setdefault("score_any", bm["score"])
+                            m["best_match"]["best"], m["best_match"]["score"] = cpick[0], cpick[1]
+                        m["best_match"]["differing_columns"] = cpick[2]
+                from .bestmatch import motif_class as _mcls      # ADDED: individual entry and its class
+                m["best_match"]["class"] = _mcls(m["best_match"]["best"]) if m["best_match"].get("best") else ""
                 m["best_match"]["no_match"] = not m["best_match"]["score"] >= min_similarity   # shown as NO MATCH
                 m["alignment_svg"] = bm.get("svg")
             motifs.append(m)

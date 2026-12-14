@@ -20,9 +20,14 @@ from .similarity import column_difference, motif_similarity, similarity_as_autos
 __all__ = ["compare", "main"]
 
 
-def compare(a, b, z=4.0, shift=0.15, min_columns=1, gapped=None):
-    """-> dict from column_difference, plus "gapped" when `gapped` is given"""
-    d = column_difference(a, b, z=z, shift=shift, min_columns=min_columns)
+def compare(a, b, z=4.0, shift=0.15, min_columns=1, gapped=None, normalise=False):
+    """-> dict from column_difference, plus "gapped" when `gapped` is given and, unless normalise is set,
+    "normalised" holding the same statistic with a stringency difference removed"""
+    d = column_difference(a, b, z=z, shift=shift, min_columns=min_columns, normalise=normalise)
+    if d is not None and not normalise:          # ADDED: report both, as motifsimilarity does
+        n = column_difference(a, b, z=z, shift=shift, min_columns=min_columns, normalise=True)
+        if n is not None:
+            d["normalised"] = {"differs": n["differs"], "columns": n["columns"], "exponent": n["exponent"]}
     if d is not None and gapped:
         d["gapped"] = similarity_as_autoseed(motif_similarity(a, b, gapped=int(gapped),
                                                               only_gapped=True)["gapped"])
@@ -46,10 +51,16 @@ def _report(na, a, nb, b, d, gapped, out):
     for (j, k), zz, ss in zip(d["pairs"], d["z"], d["shift"]):
         mark = "yes" if (zz >= 4.0 and ss >= 0.15) else ""
         out.write("  %-6d %-6d %8.1f %8.3f %s\n" % (j + 1, k + 1, zz, ss, mark))
-    out.write("  => %s (%d of %d columns differ%s)%s\n\n" % (
+    out.write("  => %s (%d of %d columns differ%s)%s\n" % (
         "DIFFERENT motifs" if d["differs"] else "the SAME motif", d["columns"], d["overlap"],
         ", too little overlap" if d.get("too_little_overlap") else "",
         "; gapped %d cosine %.3f" % (int(gapped), d["gapped"]) if gapped else ""))
+    if d.get("normalised"):                      # ADDED: the same test with a stringency difference removed
+        out.write("  => with stringency removed (exponent %.2f): %s (%d columns differ)\n" % (
+            d["normalised"]["exponent"],
+            "DIFFERENT motifs" if d["normalised"]["differs"] else "the SAME motif",
+            d["normalised"]["columns"]))
+    out.write("\n")
 
 
 def main(argv=None):
@@ -61,6 +72,9 @@ def main(argv=None):
     p.add_argument("--shift", type=float, default=0.15, help="base-frequency difference a column must show (0.15)")
     p.add_argument("--columns", type=int, default=1, help="columns that must differ for two motifs to differ (1)")
     p.add_argument("--gapped", type=int, default=None, metavar="N", help="also report the gapped N-mer cosine")
+    p.add_argument("--normalise", action="store_true",
+                   help="fit and remove one sharpening exponent per pair before testing, instead of reporting "
+                        "it alongside the plain result")
     p.add_argument("--tsv", action="store_true", help="one line per pair instead of a table")
     a = p.parse_args(argv)
     mots = []

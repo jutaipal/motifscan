@@ -161,7 +161,51 @@ def align_offset(query, target):
     return None if rc else (int(pos.value) - w, int(st.value))
 
 
-def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overlap=4):
+def fit_exponent(query, target, offset, strand, pseudocount=0.5, min_gap=0.15):
+    """ADDED: one sharpening exponent for a pair of aligned matrices. Selection stringency (SELEX cycle,
+    protein concentration, peak strength) scales every log-odds of a motif by a common factor, so the same
+    motif measured at two stringencies differs in information content without differing in preference. For the
+    two best bases of a column that factor is the ratio of log(f_top / f_second), and the median of that ratio
+    over the informative columns estimates it. Taking the median of the top-two ratio rather than a regression
+    on all four bases is deliberate: a cell that is zero in both matrices carries the same pseudocounted value
+    whatever the exponent is, and there are two or three of them in every informative column, so a plain
+    least-squares slope collapses towards 1 even on noiseless matrices."""
+    import numpy as _np
+    a = _np.asarray(query, float)
+    b = _np.asarray(target, float)
+    aa = a[::-1, ::-1] if strand == -1 else a
+    fa = (aa + pseudocount) / (aa + pseudocount).sum(0, keepdims=True)
+    fb = (b + pseudocount) / (b + pseudocount).sum(0, keepdims=True)
+    ratios = []
+    for j in range(aa.shape[1]):
+        k = j + offset
+        if not (0 <= k < b.shape[1]):
+            continue
+        order = _np.argsort(-fa[:, j])
+        top, second = int(order[0]), int(order[1])
+        if fa[top, j] - fa[second, j] < min_gap:        # flat column carries no stringency information
+            continue
+        da = float(_np.log(fa[top, j] / fa[second, j]))
+        db = float(_np.log(fb[top, k] / fb[second, k]))
+        if da > 1e-6:
+            ratios.append(db / da)
+    return float(_np.median(ratios)) if ratios else 1.0
+
+
+def apply_exponent(counts, exponent, pseudocount=0.5, lo=0.5, hi=2.0):
+    """ADDED: a count matrix sharpened or flattened by an exponent, keeping each column's own count so the
+    sampling error of the comparison is unchanged. The exponent is clamped to lo..hi: a wider range lets a
+    nearly uniform matrix be sharpened into agreement with a real motif, which is how an 0.9 bit initiator
+    profile ended up indistinguishable from 165 unrelated entries."""
+    import numpy as _np
+    m = _np.asarray(counts, float)
+    n = _np.clip(m.sum(0, keepdims=True), 1e-9, None)
+    f = (m + pseudocount) / (m + pseudocount).sum(0, keepdims=True)
+    q = f ** min(max(float(exponent), lo), hi)
+    return q / q.sum(0, keepdims=True) * n
+
+
+def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overlap=4, normalise=False):
     """ADDED: do two motifs differ beyond sampling noise? The matrices are aligned, then each aligned column is
     tested for a base-frequency difference that is both larger than its own sampling error and large enough to
     matter:
@@ -174,6 +218,14 @@ def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overl
     extension, so a column that differs only by noise contributes nothing however many sites back it: two
     noisy replicates of one motif come out the same at any depth, while a real difference at a few bases (ETS
     class I against class II) keeps them apart, which the gapped cosine does not.
+
+    normalise=True first removes a stringency difference between the two: one sharpening exponent is fitted for
+    the pair (fit_exponent) and applied to the query, so that the same motif measured at two selection
+    stringencies is not called different for being sharper. Without it the shift floor absorbs a moderate
+    difference and no more: on a 21.5 bit motif resampled at 2000 sites per column, an exponent of 1.6 (24.3
+    bits) still reads as the same motif but 2.0 (25.2 bits) does not, while with normalise=True an exponent of
+    3.0 still reads as the same. Real differences survive either way: ETS class I against class II differs in
+    9 to 10 columns with or without it. The fitted exponent is returned as "exponent".
 
     Counts are required, not frequencies: each column's own sum is the number of sites behind it.
     Returns dict: differs, columns (how many differ), overlap, offset, strand, z (per column), shift (per
@@ -188,6 +240,15 @@ def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overl
     if r is None:
         return None
     off, strand = r
+    exponent = 1.0
+    if normalise:                               # ADDED: remove a stringency difference before testing
+        exponent = fit_exponent(a, b, off, strand)
+        half = float(_np.sqrt(min(max(exponent, 0.25), 4.0)))     # meet in the middle, so that the test is
+        if strand != -1:                                         # symmetric: swapping the two matrices fits
+            a = apply_exponent(a, half)                           # 1/T and lands on the same comparison
+        else:
+            a = apply_exponent(a[::-1, ::-1], half)[::-1, ::-1]
+        b = apply_exponent(b, 1.0 / half)
     aa = a[::-1, ::-1] if strand == -1 else a
     f1 = aa / _np.clip(aa.sum(0, keepdims=True), 1e-9, None)
     f2 = b / _np.clip(b.sum(0, keepdims=True), 1e-9, None)
@@ -206,4 +267,5 @@ def column_difference(query, target, z=4.0, shift=0.15, min_columns=1, min_overl
     n = sum(1 for zz, ss in zip(zs, shifts) if zz >= z and ss >= shift)
     return {"differs": (n >= min_columns) if len(zs) >= min_overlap else True,
             "columns": n, "overlap": len(zs), "offset": off, "strand": strand, "z": zs, "shift": shifts,
+            "exponent": exponent,
             "pairs": cols, "too_little_overlap": len(zs) < min_overlap}

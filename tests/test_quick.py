@@ -737,3 +737,17 @@ def test_written_svg_carries_version_and_similarity_stats(tmp_path):
     assert "similarity: rule=" in head and "column_z=" in head
     assert "database=" in head
     assert any(m["refined_seed"] in head for m in r["motifs"])    # per-motif similarity stats
+
+
+def test_motif_classes_group_paralogs_and_keep_distinct_motifs_apart():
+    """every entry has a class; ETS paralogs share one, SPI1 and GATA keep their own"""
+    from tss_motif.bestmatch import motif_class, motif_classes
+    tab = motif_classes()
+    names = tm.motif_names()
+    assert len(tab) == len(names)
+    assert all(motif_class(n) in tab for n in names)
+    elk = [n for n in names if n.startswith(("ELK1_monomeric", "ELK3_monomeric"))]
+    assert len(elk) >= 2 and len({motif_class(n) for n in elk}) == 1, [(n, motif_class(n)) for n in elk]
+    spi1 = [n for n in names if n.startswith("SPI1_monomeric")][0]
+    assert motif_class(spi1) == spi1                       # a distinct motif stays its own class
+    assert motif_class(spi1) not in {motif_class(n) for n in elk}

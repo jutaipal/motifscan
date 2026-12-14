@@ -1,5 +1,50 @@
 # Changes
 
+## v1.8.0 (2026-12-14)
+
+### New
+- The column statistic can remove a stringency difference before testing: `column_difference(normalise=True)`
+  fits one sharpening exponent for the pair and applies half of it to each matrix. Selection stringency
+  (SELEX cycle, protein concentration, peak strength) scales every log-odds of a motif by a common factor, so
+  the same motif measured twice differs in information content without differing in preference. Without this
+  the shift floor absorbs a moderate difference and no more: on a 21.5 bit motif resampled at 2000 sites per
+  column, an exponent of 1.6 (24.3 bits) still reads as the same motif but 2.0 (25.2 bits) does not; with it
+  an exponent of 3.0 still reads as the same, while ETS class I against class II stays different.
+  `fit_exponent` and `apply_exponent` are public. Two details decide whether this works: the exponent is
+  estimated as the median ratio of the top-two-base log-odds, because a least-squares slope over all four
+  bases collapses towards 1 - a cell that is zero in both matrices carries the same pseudocounted value
+  whatever the exponent is - and half the exponent is applied to each matrix rather than all of it to one, so
+  the test stays symmetric. Applied one-sided and unbounded it let a 0.9 bit initiator profile be sharpened
+  into agreement with 165 unrelated entries.
+- Motif classes: `motif_class(name)` and `motif_classes()` give, for each of the 1987 database entries, the
+  class it belongs to - a group the column statistic cannot tell apart once a stringency difference is
+  removed, matched over the informative extent of both motifs. The classes are clustered over the whole
+  source (all 3933 Table S1 matrices and all 1019 JASPAR CORE vertebrate profiles, 4961 in total), not only
+  over the entries that became database entries, so membership uses every matrix as evidence and every matrix
+  is a candidate class centre; each class is then named after its best-named member, preferring a monomeric
+  human entry over the greedy centre. 1796 classes over the database entries, 1644 of them a single entry:
+  under this criterion most entries are genuinely distinguishable, and only the closest paralogs group
+  (ELK1 with ELK3 and FLI1, ELF1 with ETV2, MYOD1 with MYOG), while SPI1, GATA1, GATA2, CTCF and MAFK keep
+  their own. Requiring the match to span the informative extent of both motifs is what keeps families apart:
+  over a four-column window a CAP-SELEX composite is indistinguishable from several unrelated monomers and
+  bridges them into one class - without that requirement one class ran to 131 entries spanning ARNT, BACH1,
+  BATF and BARHL2.
+- `autoseed` reports both labels: `best_match["best"]` names the individual entry and `best_match["class"]`
+  its class, so a motif matched to an awkwardly named composite entry (`gntR_ATF7_spacing_CAP-SELEX_ID-2652`)
+  still reports the class JUN. The class is a column in `prefix_summary.tsv` and in the HTML report, and
+  `docs/motif_database.tsv` carries it for every entry.
+
+### Changed
+- `autoseed(column_normalise=True)` (new, default): deduplication, family grouping and identification remove a
+  stringency difference before comparing.
+- `autoseed(match_columns=True)` (new, default): among database entries within 2 per cent of the best cosine
+  score, the one differing in fewest columns is reported, and the count is kept as
+  `best_match["differing_columns"]`. The margin is deliberately tight - at 10 per cent the column count starts
+  trading a clearly better match for a marginally cleaner one, which on K562 relabelled an ETS motif from
+  ELF5 (0.95) to a HOXB2_ELK1 composite (0.84).
+- `python -m tss_motif.compare` reports the plain verdict and the normalised one with the fitted exponent;
+  `--normalise` tests only the normalised version.
+
 ## v1.7.0 (2026-12-14)
 
 ### Changed
