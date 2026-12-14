@@ -348,8 +348,15 @@ TF-class 6-mers, original_counts / refined_counts = matched sites and %, iterati
 `rejected` (seed, reason: similar / empty seed / failed to converge), `merged_svg` (autoseed's summary figure),
 `seeds`, `extensions`, `summary`.
 
-`seed_sort="excess"` ranks seeds by excess (signal - scaled background) instead of signal count; use it with
-genomic data, where abundant compositional k-mers otherwise fill the top `top_n` (not with `legacy=True`).
+`seed_sort="excess"` (the default since 1.6.1) ranks seeds by excess (signal - scaled background) instead of
+signal count, so that abundant compositional k-mers do not fill the top `top_n`: on genomic data a fixed
+`"signal"` ranking loses motifs such as GATA, whose best k-mer is only rank 31 by excess but far down by raw
+count. `seed_sort="signal"` restores the autoseed ordering, and is the default with `legacy=True`.
+
+`count_threshold="auto"` (the default since 1.6.1) scales the minimum k-mer count with the size of the signal
+set, one count per 40 kb, between 5 and 100 (100 with `legacy=True`). A fixed threshold silently discards real
+motifs in small sets: in 1000 peaks of 200 bp a motif present in a third of them has about 35 exact k-mer
+matches, below the old fixed 100, so it never reaches seed finding at all.
 
 GC/CpG-matched background for genomic regions (no files written; regions are passed as a dict):
 ```python

@@ -650,7 +650,8 @@ def test_match_factors_and_report(tmp_path):
     a = tm.autoseed(fs, fb, min_k=6, max_k=8, top_n=15, threads=2, adm=False)
     assert a["motifs"] and all("label" in m and "family" in m and "variant" in m for m in a["motifs"])
     assert a["summary"]["families"] >= 1
-    assert [m["label"] for m in a["motifs"]][0].endswith("a")
+    labels = [m["label"] for m in a["motifs"]]            # acceptance order, not label order
+    assert all("%s%s" % (f, "a") in labels for f in sorted({m["family"] for m in a["motifs"]}))
     h = tm.html_report(a, title="t")
     assert h.startswith("<!DOCTYPE html>") and "</html>" in h
     assert h.count("class='card'") == a["summary"]["families"]
@@ -674,3 +675,25 @@ def test_report_width_ic():
     big = w * 1000                                               # counts grow: the bits do not, so the width holds
     m3, _, _ = _extend_by_ic(big, 8, q, 16.27, 0.40)
     assert m3.shape[1] == 9
+
+
+def test_auto_count_threshold_scales_with_the_signal_set(tmp_path):
+    """count_threshold="auto" scales with signal size, and finds a motif too rare for the fixed default"""
+    from tss_motif.autoseed import _auto_count_threshold
+    rnd = random.Random(31)
+    base = lambda n: "".join(rnd.choice("ACGT") for _ in range(n))
+    sig, bg = [], []
+    for i in range(800):                                  # 800 x 200 bp = 160 kb -> auto threshold 5, not 100
+        s = base(200)
+        if i % 3 == 0:                                    # motif in a third of the sequences: ~266 copies
+            p = rnd.randrange(20, 160)
+            s = s[:p] + "AGATAAGG" + s[p + 8:]
+        sig.append(s)
+        bg.append(base(200))
+    sp = tmp_path / "s.seq"; bp = tmp_path / "b.seq"
+    sp.write_text("\n".join(sig) + "\n"); bp.write_text("\n".join(bg) + "\n")
+    assert _auto_count_threshold(str(sp), None, None, 0, None) == 5
+    assert _auto_count_threshold(str(sp), None, None, 0, None, per_bp=1e3) == 100      # clamped to the ceiling
+    r = tm.autoseed(str(sp), str(bp), min_k=6, max_k=8, top_n=20, threads=2, adm=False, svg=False)
+    found = [m["refined_seed"].upper() for m in r["motifs"]]
+    assert any("GATAAG" in s or "CTTATC" in s for s in found), found

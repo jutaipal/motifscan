@@ -817,6 +817,21 @@ def _leash_ok(seed0, new, k):
     return best is not None and best <= k
 
 
+def _auto_count_threshold(signal, regions, exclude, pad, summit, per_bp=40000.0, lo=5, hi=100):
+    """ADDED: k-mer count threshold scaled to the size of the signal set (one count per 40 kb of signal,
+    floor 5, never above the fixed default of 100). A fixed threshold silently discards real motifs in small
+    sets: in 1000 x 200 bp peaks a motif present in a third of them has about 35 exact k-mer matches, so it
+    never reaches seed finding at count_threshold=50 or 100."""
+    if regions is not None:
+        bp = float(_prepare_regions(regions, exclude, pad, summit)[1].get("mask_bp", 0))
+    else:
+        try:
+            bp = float(os.path.getsize(signal))
+        except (OSError, TypeError, ValueError):
+            return int(hi)
+    return int(max(lo, min(hi, round(bp / per_bp))))
+
+
 def _families(mots, cutoff, gapped=6, prefilter=0.3):
     """ADDED: group accepted motifs into families and label them 1a, 1b, 2a ... Two motifs are in one family
     when their gapped k-mer similarity exceeds `cutoff`, i.e. when the gapped duplicate filter would have kept
@@ -1189,11 +1204,11 @@ def write_results(result, prefix):
 
 
 
-def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold=100,
+def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold="auto",
              length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, existing=None, background_correction=True,
              conditional="shard", z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
              signal_regions=None, background_regions=None, exclude=None, background_exclude=None, pad=0,
-             summit=None, threads=None, legacy=False, verbose=False, seed_sort="signal",
+             summit=None, threads=None, legacy=False, verbose=False, seed_sort=None,
              refine="expectation", refine_g=16.27, motif_z=4.0, min_fold=1.2, best_match=True,
              min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0,
              adm=True, adm_loop="refine", adm_one_per_read=False, adm_sims=200, adm_alpha=0.01, adm_outside=0,
@@ -1204,8 +1219,10 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
-    1. find_seeds: local-maximum k-mers (min_k..max_k), top_n by signal count (seed_sort="signal", as
-       autoseed) or by excess (seed_sort="excess": signal - scaled background; favours enriched over abundant);
+    1. find_seeds: local-maximum k-mers (min_k..max_k), top_n by excess (seed_sort="excess", the default:
+       signal - scaled background; favours enriched over abundant) or by signal count (seed_sort="signal", as
+       autoseed; the default with legacy=True). count_threshold="auto" (default) scales the minimum k-mer count
+       with the size of the signal set (one per 40 kb, 5..100; 100 with legacy=True);
     2. extend_seeds: each seed extended by up to max_extension bases (flanks or gap filling);
        conditional="shard" (default; not with legacy=True): one-pass local maximum on the graph of k-mers that
        contain the seed, score = smoothed excess (signal - lambda x background, lambda = the seeds' scale) - seed
@@ -1321,8 +1338,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     and %), iterations (seed path), svg), rejected (list: original_seed, reason), merged_svg, seeds
     (find_seeds result), extensions (extend_seeds best), summary. legacy=True: as the programs (see module doc).
     """
+    if seed_sort is None:                        # ADDED: default "excess" (enrichment), "signal" with legacy
+        seed_sort = "signal" if legacy else "excess"
     if seed_sort not in ("signal", "excess") or (legacy and seed_sort != "signal"):
         raise ValueError('seed_sort must be "signal" (autoseed) or "excess" (not with legacy=True)')
+    if isinstance(count_threshold, str) and count_threshold != "auto":
+        raise ValueError('count_threshold must be a number or "auto"')
     if accept_order not in ("z", "fold", "seed"):
         raise ValueError('accept_order must be "z", "fold" or "seed"')
     if mode not in ("denovo", "known", "both"):
@@ -1354,6 +1375,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                                                      summit=summit) else False
     dinuc = False if legacy else dinucleotide_correction
     log = print if verbose else (lambda *a, **k: None)
+    if count_threshold == "auto":                # ADDED: scale the threshold with the size of the signal set
+        count_threshold = 100 if legacy else _auto_count_threshold(signal, signal_regions, exclude, pad, summit)
+        log("count_threshold=auto -> %d" % count_threshold)
     nth = _threads(threads)
     reg = dict(signal_regions=signal_regions, background_regions=background_regions, exclude=exclude,
                background_exclude=background_exclude, pad=pad, summit=summit)

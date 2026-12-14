@@ -1,5 +1,27 @@
 # Changes
 
+## v1.6.1 (2026-12-14)
+
+### Changed
+- `autoseed(seed_sort=)` now defaults to `"excess"` (was `"signal"`); `legacy=True` keeps `"signal"`. Ranking
+  the top `top_n` seeds by signal count lets abundant low-enrichment k-mers crowd out real motifs: on K562 ATAC
+  peaks GATA's best k-mer (`AGATAAGG`, 899 signal vs 149 background, 6.0-fold) is rank 31 by excess but far
+  down by count, so GATA was never among the seeds. Matched database motifs across four datasets (Sahu STARR-seq
+  promoters, K562/GM12878/HepG2 ATAC): 45 -> 60. The signal ranking contributed no TF family that the excess
+  ranking misses on any of the four.
+- `autoseed(count_threshold=)` now defaults to `"auto"`, which scales the minimum k-mer count with the size of
+  the signal set (one count per 40 kb, clamped to 5..100); a number still sets it directly and `legacy=True`
+  keeps 100. A fixed threshold discards real motifs in small sets: with 1000 peaks of 200 bp only 35 of 5257
+  local maxima reach 100 counts, and GATA's best k-mer has 36, so it is dropped before seed finding. On 1000
+  peaks the scaled threshold recovers GATA and CTCF (5 -> 8 matched motifs).
+
+### Benchmarks
+- Against the state of the art on identical K562 ATAC sequences (10000 peak summits +-100 bp vs 43915
+  GC/dinucleotide-matched background, scored as a database match >= 0.3): motifscan 12 matched in 73 s and
+  0.3 GB, STREME 5.4.1 8 matched in 784 s and 5.7 GB. On 30000 sequences motifscan 8 matched in 37 s,
+  TF-MoDISco-lite 3.0.0 6 in 271 s plus CNN training, STREME 7 in 1696 s. All three fail on CTCF the same way:
+  its full consensus needs the seed to relocate, and the result is then rejected as a GC-box duplicate.
+
 ## v1.6.0 (2026-12-12)
 
 ### Fixed

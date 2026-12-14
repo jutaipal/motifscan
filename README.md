@@ -118,8 +118,8 @@ tm.best_motif(m[0]["counts"])["best"]                     # best database match 
 a = tm.autoseed("peaks.fa", "background.fa", 5, 8, top_n=100, max_extension=4, threads=8)
 a["motifs"][0]["counts"], a["motifs"][0]["tf"], a["merged_svg"]       # legacy=True: exactly as the programs
 bg = tm.gc_matched_background("hg38.fa.gz", "promoters.bed", per_region=10)  # GC/CpG-matched windows (dict)
-tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", background_regions=bg["regions"],
-            seed_sort="excess")                  # genomic regions: CpG correction "local" by default
+tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", background_regions=bg["regions"])
+#   seeds ranked by excess and count_threshold="auto" by default; CpG correction "local" for genomic regions
 #   dinucleotide_correction=False / "site" / "local", dinucleotide_table=4x4 counts, local_prior=200
 
 # motifs from model attributions (DeepLIFT/DeepSHAP, chromBPNet .h5): activators and repressors, no seqlets
