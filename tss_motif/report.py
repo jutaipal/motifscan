@@ -53,7 +53,10 @@ document.querySelectorAll('th').forEach(function(th,i){th.onclick=function(){
 """
 
 
-_LIB = re.compile(r"\d+N|^HT-SELEX$|^Methyl|^ChIP", re.I)        # library / assay tokens, not factor names
+_LIB = re.compile(r"\d+N|^HT-SELEX$|^Methyl|^ChIP|^CAP-SELEX$|^GHT-SELEX$|^SELEX$|^PBM$|^ID-\d+$",
+                 re.I)                                           # library / assay tokens, not factor names
+_TYPE = re.compile(r"^(monomeric|dimeric|composite|spacing|trimeric|tetrameric|unknown|ssDNA-binding)$",
+                  re.I)                                          # motif type token in the 2026 database names
 _MA = re.compile(r"^(MA|UN)\d+\.\d+$")                          # a JASPAR id: the factor follows it
 
 
@@ -65,7 +68,7 @@ def match_factors(name):
     for tok in str(name or "").split("_"):
         if not tok or _LIB.search(tok):
             break
-        if _MA.match(tok):
+        if _MA.match(tok) or _TYPE.match(tok):
             continue
         if len(tok) <= 12 and re.match(r"^[A-Za-z][A-Za-z0-9.\-]*$", tok):
             out.append(tok)

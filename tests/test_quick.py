@@ -42,7 +42,7 @@ def reads(tmp_path_factory):
 
 def test_database_loads():
     names, widths = tm.motif_names(), tm.motif_widths()
-    assert len(names) == len(widths) == 1260
+    assert len(names) == len(widths) == 1987          # 2026 representative set (1.7.0)
     assert "MA0079.5_SP1" in names
 
 
@@ -697,3 +697,43 @@ def test_auto_count_threshold_scales_with_the_signal_set(tmp_path):
     r = tm.autoseed(str(sp), str(bp), min_k=6, max_k=8, top_n=20, threads=2, adm=False, svg=False)
     found = [m["refined_seed"].upper() for m in r["motifs"]]
     assert any("GATAAG" in s or "CTTATC" in s for s in found), found
+
+
+def test_width_consistent_match_prefers_the_monomer():
+    """a one-block query takes the best single-block entry when a dimer entry scores only a fraction higher"""
+    import numpy as np
+    from tss_motif.autoseed import _ic_blocks, _width_consistent_match
+    from tss_motif.bestmatch import motif_db_matrix
+    spi1 = [n for n in tm.motif_names() if n.startswith("SPI1_monomeric")][0]
+    q = np.ascontiguousarray(np.asarray(motif_db_matrix(spi1), float))
+    assert _ic_blocks(q)[0] == 1                               # the monomer entry has one informative block
+    bm = tm.best_motif(q, gapped=8, top=8)
+    pick = _width_consistent_match(q, bm["top"])
+    assert pick is not None
+    assert _ic_blocks(motif_db_matrix(pick[0]))[0] == 1        # picked entry is single-block
+    assert pick[1] >= 0.9 * bm["score"]                        # and not materially worse
+    two = np.ascontiguousarray(np.concatenate([q, np.full((4, 6), 0.25), q], axis=1))
+    assert _ic_blocks(two)[0] == 2                             # two blocks separated by background
+
+
+def test_written_svg_carries_version_and_similarity_stats(tmp_path):
+    """written .svg files start with a provenance comment: version, UTC date, settings, per-motif stats"""
+    import xml.etree.ElementTree as ET
+    rnd = random.Random(5)
+    sig, bg = [], []
+    for i in range(2000):
+        s = "".join(rnd.choice("ACGT") for _ in range(60))
+        sig.append(s[:20] + ETS + s[20 + len(ETS):] if i % 2 == 0 else s)
+        bg.append("".join(rnd.choice("ACGT") for _ in range(60)))
+    fs, fb = _write_lines(tmp_path / "s.seq", sig), _write_lines(tmp_path / "b.seq", bg)
+    r = tm.autoseed(fs, fb, min_k=6, max_k=8, top_n=10, threads=2, adm=False)
+    files = tm.write_results(r, str(tmp_path / "run"))
+    svg = [f for f in files if f.endswith("_pwm.svg")]
+    assert svg, files
+    txt = open(svg[0]).read()
+    ET.fromstring(txt)                                       # the comment must not break the XML
+    head = txt[:txt.index("-->")]
+    assert tm.__version__ in head and "written " in head
+    assert "similarity: rule=" in head and "column_z=" in head
+    assert "database=" in head
+    assert any(m["refined_seed"] in head for m in r["motifs"])    # per-motif similarity stats

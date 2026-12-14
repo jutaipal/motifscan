@@ -1,1 +1,4 @@
 include src/*.c
+include docs/*.md
+include docs/*.tsv
+include docs/*.py

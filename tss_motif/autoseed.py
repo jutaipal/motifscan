@@ -817,6 +817,50 @@ def _leash_ok(seed0, new, k):
     return best is not None and best <= k
 
 
+def _ic_blocks(m, bits=0.5, gap=3):
+    """ADDED: informative blocks of a matrix: runs of columns with >= bits information content, merged across
+    runs of fewer than gap weak columns. Returns (n_blocks, span) where span is first to last informative
+    column. A monomer has one block; a CAP-SELEX dimer entry has two."""
+    m = np.asarray(m, float)
+    s = np.maximum(m.sum(0), 1e-12)
+    f = m / s
+    ic = 2.0 + (f * np.log2(np.maximum(f, 1e-12))).sum(0)
+    on = ic >= bits
+    if not on.any():
+        return 0, 0
+    idx = np.flatnonzero(on)
+    n, weak = 1, 0
+    for a, b in zip(idx[:-1], idx[1:]):
+        weak = b - a - 1
+        if weak >= gap:
+            n += 1
+    return n, int(idx[-1] - idx[0] + 1)
+
+
+def _width_consistent_match(counts, top, margin=0.9):
+    """ADDED: the best database entry whose number of informative blocks fits the query, among entries scoring
+    at least margin x the best score. A monomer-sized query (one informative block) then takes the best
+    single-block entry, so a CAP-SELEX dimer whose matching half scores a fraction higher is not reported as
+    the match; a query with two blocks may take a dimer. The margin keeps a clearly better dimer entry when no
+    monomer comes close - for factors with no monomer in the database (JUN, FOS, SPIB, ATOH1, TFAP2C) a dimer
+    entry is the only true match. Returns (name, score) or None when no entry fits."""
+    from .bestmatch import motif_db_matrix
+    qn, _ = _ic_blocks(counts)
+    if qn == 0 or not top:
+        return None
+    floor = float(top[0][1]) * float(margin)
+    for name, score in top:
+        if float(score) < floor:
+            break
+        try:
+            dn, _d = _ic_blocks(motif_db_matrix(name))
+        except Exception:
+            continue
+        if dn <= qn:
+            return name, float(score)
+    return None
+
+
 def _auto_count_threshold(signal, regions, exclude, pad, summit, per_bp=40000.0, lo=5, hi=100):
     """ADDED: k-mer count threshold scaled to the size of the signal set (one count per 40 kb of signal,
     floor 5, never above the fixed default of 100). A fixed threshold silently discards real motifs in small
@@ -1155,6 +1199,53 @@ def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, le
             "adm_svg": adm_svg(motifs) if (svg and motifs) else None}
 
 
+def _motif_names_cached(_c=[]):
+    """ADDED: database size for the provenance stamp"""
+    if not _c:
+        from . import motif_names
+        _c.append(len(motif_names()))
+    return range(_c[0])
+
+
+def _svg_stamp(svg, result):
+    """ADDED: provenance comment at the top of a written .svg: package version, UTC date, the run's similarity
+    settings and, per motif, its label, seed, site counts, fold and database match. XML comments are ignored by
+    renderers, so the figure is unchanged."""
+    import datetime
+    from . import __version__
+    s = (result.get("summary") or {}).get("settings") or {}
+    out = ["motifscan (tss_motif) %s, written %sZ" % (__version__,
+           datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))]
+    if s:
+        out.append("     similarity: rule=%s cutoff=%s gapped=%s column_z=%s column_shift=%s column_cols=%s"
+                   % (s.get("similarity_rule"), s.get("similarity_cutoff"), s.get("similarity_gapped"),
+                      s.get("column_z"), s.get("column_shift"), s.get("column_cols")))
+        out.append("     seeds: sort=%s top_n=%s count_threshold=%s z=%s extension=%s refine_loop=%s"
+                   % (s.get("seed_sort"), s.get("top_n"), s.get("count_threshold"), s.get("z"),
+                      s.get("conditional"), s.get("refine_loop")))
+        out.append("     report_width=%s report_ic=%s match_width=%s database=%s motifs"
+                   % (s.get("report_width"), s.get("report_ic"), s.get("match_width"), s.get("database_motifs")))
+    for m in result.get("motifs", []):
+        bm = m.get("best_match") or {}
+        rc = m.get("refined_counts") or {}
+        sig, bgc = rc.get("signal", 0), rc.get("background", 0)
+        out.append("     %-5s %-16s sites %s/%s fold %s  match %s %s"
+                   % (m.get("label", ""), m.get("refined_seed", ""), sig, bgc,
+                      ("%.2f" % (sig / bgc)) if bgc else "na",
+                      "NO MATCH" if bm.get("no_match") else bm.get("best", ""),
+                      ("%.3f" % bm["score"]) if bm.get("score") is not None else ""))
+    comment = "<!-- " + "\n".join(out).replace("--", "- -") + " -->\n"
+    i, low = 0, svg.lower()                          # after the xml declaration and doctype, or the file starts
+    if low.startswith("<?xml"):                      # with a comment before them, which is not valid XML
+        i = svg.index("?>") + 2
+        i += 1 if svg[i:i + 1] == "\n" else 0
+    j = low.find("<!doctype", i)
+    if j != -1:
+        i = svg.index(">", j) + 1
+        i += 1 if svg[i:i + 1] == "\n" else 0
+    return svg[:i] + comment + svg[i:]
+
+
 def write_results(result, prefix):
     """ADDED: write an autoseed result: prefix_pwm.svg, prefix_adm.svg, one .pfm per PWM motif and one .adm per
     ADM motif (names as motif["name"], prefixed by the family label when there is one, so the files, the table
@@ -1171,9 +1262,9 @@ def write_results(result, prefix):
     if d:
         _os.makedirs(d, exist_ok=True)
     if result.get("merged_svg"):
-        w(prefix + "_pwm.svg", result["merged_svg"])
+        w(prefix + "_pwm.svg", _svg_stamp(result["merged_svg"], result))
     if result.get("adm_svg"):
-        w(prefix + "_adm.svg", result["adm_svg"])
+        w(prefix + "_adm.svg", _svg_stamp(result["adm_svg"], result))
     if result.get("motifs"):                             # ADDED: the HTML report
         from .report import html_report
         w(prefix + "_report.html", html_report(result, title=_os.path.basename(prefix) or "autoseed"))
@@ -1215,7 +1306,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
              known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
-             column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40):
+             column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
+             match_width=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1292,6 +1384,10 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     numbered in acceptance order and the variants within one are ordered by database match, so "a" is the
     family's own model and the letters after it are the variants that differ from it at a few bases.
 
+    match_width (ADDED, default True): report the best database entry whose informative width fits the query -
+        a query with one informative block takes the best single-block (monomer) entry, so a CAP-SELEX dimer
+        whose matching half scores a fraction higher is not reported as the match; the unconstrained best is
+        kept as best_match["best_any"]/["score_any"]. False = the best entry by score, as before.
     best_match: each accepted motif is matched to the motif database (best_motif; True = gapped 8, or a
        dict of best_motif options, False = off): motif["best_match"], motif["alignment_svg"]; the merged SVG
        shows the best match under each motif's table (not with legacy=True); similarity below
@@ -1676,7 +1772,14 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 bm = best_motif(counts, threads=nth, name=name, **opts)
                 m["best_match"] = {k: bm.get(k) for k in ("best", "score", "top", "contamination", "alignment",
                                                           "alpha", "kmer", "gapped")}
-                m["best_match"]["no_match"] = not bm["score"] >= min_similarity      # shown as NO MATCH
+                if match_width and bm.get("top"):        # ADDED: report an entry whose width fits the query
+                    pick = _width_consistent_match(counts, bm["top"],
+                                                   0.9 if match_width is True else float(match_width))
+                    if pick and pick[0] != bm["best"]:
+                        m["best_match"]["best_any"] = bm["best"]
+                        m["best_match"]["score_any"] = bm["score"]
+                        m["best_match"]["best"], m["best_match"]["score"] = pick
+                m["best_match"]["no_match"] = not m["best_match"]["score"] >= min_similarity   # shown as NO MATCH
                 m["alignment_svg"] = bm.get("svg")
             motifs.append(m)
             log("Seed %s -> %s ACCEPTED%s" % (seed0, new, " (loop)" if rule == "full" and
@@ -1695,7 +1798,15 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     summary = {"seeds": len(order), "extended_seeds": len(ext_seeds), "motifs": len(motifs),
                "dinucleotide_correction": dinuc,
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
-               "find_seeds": fs["summary"], "extend_seeds": ex["summary"]}
+               "find_seeds": fs["summary"], "extend_seeds": ex["summary"],
+               "settings": {                         # ADDED: provenance, stamped into written .svg files
+                   "seed_sort": seed_sort, "count_threshold": count_threshold, "top_n": int(top_n),
+                   "conditional": conditional, "z": z, "refine_loop": refine_loop,
+                   "similarity_rule": similarity_rule, "similarity_cutoff": similarity_cutoff,
+                   "similarity_gapped": similarity_gapped, "column_z": column_z,
+                   "column_shift": column_shift, "column_cols": int(column_cols),
+                   "report_width": report_width, "report_ic": report_ic, "match_width": match_width,
+                   "database_motifs": len(_motif_names_cached())}}
     if motifs and not legacy:                            # ADDED: families, labelled 1a, 1b, ...
         nfam = _families(motifs, similarity_cutoff, similarity_gapped or 6, similarity_prefilter)
         summary["families"] = nfam

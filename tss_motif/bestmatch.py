@@ -1,6 +1,6 @@
 """Best database match of a motif (bestmotif, J. Taipale 2026): scoring in C (src/bestmatch.c), report here.
 
-best_motif(counts) scores a count matrix against the inlined motif database (bestmotif's 1,232 HT-/CAP-SELEX
+best_motif(counts) scores a count matrix against the inlined motif database (1,959 HT-/CAP-SELEX and JASPAR
 motifs plus 28 additional profiles) with bestmotif's similarity (cosine over all k-mers of the best log-ratio
 k-mer scores, either strand), optionally with bestmotif -a (stringency alpha fitted per candidate), checks
 for contamination by constant sequences (Widom 601, sequencing primers, user sequences) and aligns the query
@@ -26,6 +26,8 @@ _lib.tss_best_match_align.argtypes = [_f64, ctypes.c_int, ctypes.c_int, ctypes.P
 _lib.tss_best_match_alignscores.restype = ctypes.c_int
 _lib.tss_best_match_alignscores.argtypes = [_f64, ctypes.c_int, _i32, ctypes.c_int, _f64]
 _lib.tss_motif_db_count.restype = ctypes.c_int
+_lib.tss_motifs_total_count.argtypes = []
+_lib.tss_motifs_total_count.restype = ctypes.c_int
 _lib.tss_motif_db_name.restype = ctypes.c_char_p
 _lib.tss_motif_db_name.argtypes = [ctypes.c_int]
 _lib.tss_motif_db_width.restype = ctypes.c_int
@@ -49,7 +51,8 @@ BESTMOTIF_VERSION = "spacek40 v0.200 DEC 19 2018"
 
 def motif_database():
     """[(name, width)] of the inlined motif database (index order)"""
-    return [(_lib.tss_motif_db_name(i).decode(), _lib.tss_motif_db_width(i)) for i in range(_lib.tss_motif_db_count())]
+    n = _lib.tss_motifs_total_count()          # ADDED: includes matrices added with register_motifs
+    return [(_lib.tss_motif_db_name(i).decode(), _lib.tss_motif_db_width(i)) for i in range(n)]
 
 
 def motif_db_matrix(name_or_index):
@@ -91,7 +94,8 @@ def best_motif(counts, kmer=None, gapped=8, adjust=False, database="all", top=5,
                 half-k-mer window sums, same definition, differences in rounding only (~1e-16 relative)
     adjust      bestmotif -a: per candidate, the log-odds of one matrix are scaled by the alpha (0.1-10) that
                 maximises the similarity
-    database    "all" (1,260 profiles), "bestmotif" (bestmotif's 1,232 HT-/CAP-SELEX motifs), or list of names
+    database    "all" (1,987 profiles), "bestmotif" (the 1,959 collection and JASPAR motifs, without the 28
+                extra profiles below), or list of names
     contamination  score 10-base windows of constant sequences (bestmotif's Widom 601 and primers, plus
                 `contaminants` = list of ACGT strings) as bestmotif does
     align       align the query to the best motif (bestmotif Align_pwm) and draw the alignment SVG

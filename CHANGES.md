@@ -1,5 +1,39 @@
 # Changes
 
+## v1.7.0 (2026-12-14)
+
+### Changed
+- The inlined motif database is rebuilt from the 2026 collection: 1,260 -> 1,987 profiles. 1,510 are
+  representatives reclustered from the 3,933 matrices of Supplementary Table S1 with the package's own column
+  statistic (align, then per column z >= 4 and shift >= 0.25), as a greedy minimum dominating set of the graph
+  of indistinguishable matrices, with ties resolved in favour of monomeric matrices, then human HGNC symbols,
+  then information content; 449 are JASPAR CORE vertebrate profiles (JASPAR2026) that no representative
+  matched, excluding those within 0.8 gapped cosine of one; the 28 extra TSS, consensus and MA profiles are
+  carried over unchanged. Names are `TF1[_TF2]_type_experiment_ID` and `MAxxxx.y_Name`; every matrix keeps its
+  original reference in the shipped table. Monomeric coverage rises from 212 to 408 entries, which is what the
+  old database lacked: on K562 ATAC peaks the SPI-class ETS motif now matches `SPIB_monomeric` at 0.89 instead
+  of the `SPIB_HOXC10` dimer at 0.33, and matched motifs go from 19 to 23 of 31. One JASPAR profile was left
+  out because the scanner supports widths 1..32 and it is 33 wide.
+- `match_factors` skips the motif-type and `ID-nnnn` tokens of the new names, so `SPIB_monomeric_HT-SELEX_ID-3277`
+  reports SPIB while old-style dimer names still report both factors.
+
+### New
+- `autoseed(match_width=True)` (default): the reported database match is the best entry whose number of
+  informative blocks fits the query, among entries scoring at least 0.9x the best score, so a dimer entry whose
+  matching half scores a fraction higher is not reported for a monomer-sized motif; the unconstrained best is
+  kept as `best_match["best_any"]`. The cosine itself does pad flanks (max(k1,k2)-2 background columns on both
+  matrices) but charges almost nothing for a second informative half: a target containing two copies of the
+  query scores 1.000 in the ungapped mode.
+- Written `.svg` files carry a provenance comment after the DOCTYPE: package version, UTC timestamp, the run's
+  similarity and seed settings, the database size, and one line per motif with label, seed, site counts, fold
+  and database match. The comment is placed after the XML declaration and escapes `--`, so the file still
+  parses as XML.
+- `tss_motif.__version__`.
+
+### Fixed
+- `motif_database()` enumerated only the inlined table, so matrices added with `register_motifs` were invisible
+  to `best_motif`; it now uses `tss_motifs_total_count()`.
+
 ## v1.6.1 (2026-12-14)
 
 ### Changed

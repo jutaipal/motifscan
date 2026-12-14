@@ -34,7 +34,7 @@ pip install ./motifscan
 
 Check:
 ```bash
-python -c "import tss_motif as tm; print(len(tm.motif_names()), 'motifs')"     # 1260 motifs
+python -c "import tss_motif as tm; print(len(tm.motif_names()), 'motifs')"     # 1987 motifs
 ```
 
 The original command-line program is still available (same results as `scan_tss`):
@@ -420,7 +420,7 @@ open("alignment.svg", "w").write(b["svg"])    # query aligned to the best motif 
 tm.best_motif(m["counts"], kmer=(6, 6), gapped=None, prefilter=None)   # bestmotif `query 6 6`, all motifs
 ```
 bestmotif (J. Taipale) in C (src/bestmatch.c): similarity = cosine over all (gapped) k-mers of 10^(best
-log-ratio k-mer score, either strand); database = bestmotif's 1,232 HT-/CAP-SELEX motifs plus 28 profiles
+log-ratio k-mer score, either strand); database = the 1,959 collection and JASPAR motifs plus 28 profiles
 (`database="bestmotif"` for bestmotif's set only).
 - default `gapped=8` (4 + gap + 4): fewer composite (CAP-SELEX heterodimer) hits than 6-mers, e.g. ETS ->
   ELF2/EHF, GATA -> GATA5, RUNX -> RUNX2, FOX -> FOXA1, NRF1 -> NRF1. Long, highly specific motifs (CTCF) score
