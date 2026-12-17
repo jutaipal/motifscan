@@ -158,6 +158,58 @@ if (kmer_length % 2 == 1 && gap_position == kmer_length / 2 - 1) return (1);
 else return (0);
 }
 
+
+/* ADDED: selection correction for gapped seeds. lm_Localmax compares a gapped k-mer with its neighbours in
+   gap length and gap position, but when the half across the gap carries no signal those neighbours are
+   independent cells with the same mean, so the largest of them stands ~3 sd above the others by chance and
+   the comparison is passed by a fluctuation. Measured on simulated data: a noise partner reached 4.0-4.8 sd
+   over its own background rate while a planted spaced dimer reached 10.7. The cell therefore has to clear a
+   threshold widened for every gapped configuration the search could have returned, not merely beat its
+   neighbours. Ungapped seeds are untouched. */
+static int lm_gap_sel = 0;
+static double lm_gap_sel_z = 4.0;
+static int lm_gs_kmin = 0, lm_gs_kmax = -1;        /* k range the counts table was allocated for */
+void tss_seeds_set_gap_selection(int on, double z) { lm_gap_sel = on; lm_gap_sel_z = z > 0 ? z : 4.0; }
+
+/* ADDED: a gapped k-mer that carries a real half site inherits that half's enrichment, so measuring the whole
+   cell against genome background cannot tell a true spaced pair from a half site beside noise. The test has to
+   condition on one half: hold it fixed, take the partner distribution's shape from the background, and ask
+   whether this partner stands above it by more than the largest of the partner configurations searched would
+   stand by chance. Both halves are tested and the weaker one decides. */
+static int lm_half_ok(long int *****results, short int file_number, short int L, short int p, short int g,
+                      long int kmer, short int fix_left)
+{
+    short int wl = p, wr = L - p;                       /* bases left and right of the gap */
+    short int wpart = fix_left ? wr : wl;               /* the partner being scored */
+    if (wpart <= 0 || wl <= 0 || wr <= 0) return 1;
+    long int npart = 1L << (2 * wpart);
+    long int shift = 2 * wr;
+    long int base = fix_left ? ((kmer >> shift) << shift) : (kmer & ((1L << shift) - 1));
+    double s_tot = 0.0, b_tot = 0.0;
+    for (long int v = 0; v < npart; v++) {
+        long int idx = fix_left ? (base | v) : ((v << shift) | base);
+        s_tot += (double)results[file_number][L][p][g][idx];
+        b_tot += (double)results[0][L][p][g][idx];
+    }
+    if (s_tot <= 0.0 || b_tot <= 0.0) return 1;
+    double expected = (double)results[0][L][p][g][kmer] * (s_tot / b_tot);
+    if (expected < 1.0) expected = 1.0;
+    double z = ((double)results[file_number][L][p][g][kmer] - expected) / sqrt(expected);
+    double M = (double)npart * (double)L * (double)LM_MAX_GAP_LENGTH;   /* partners x positions x gaps */
+    return z > sqrt(lm_gap_sel_z * lm_gap_sel_z + 2.0 * log(M));
+}
+
+static int lm_gap_selection_ok(long int *****results, short int file_number, short int L,
+                               short int p, short int g, long int kmer)
+{
+    if (!lm_gap_sel || g <= 0) return 1;                       /* ungapped seeds are untouched */
+    if (L < lm_gs_kmin || L > lm_gs_kmax || p <= 0 || p >= L || g > LM_MAX_GAP_LENGTH) return 1;
+    if (!results[file_number][L] || !results[file_number][L][p] || !results[file_number][L][p][g]) return 1;
+    if (!results[0][L] || !results[0][L][p] || !results[0][L][p][g]) return 1;
+    return lm_half_ok(results, file_number, L, p, g, kmer, 1)
+        && lm_half_ok(results, file_number, L, p, g, kmer, 0);
+}
+
 /* ----- copied from localmax-motif.c lines 675-1012 (lm_Localmax) ----- */
 short int lm_Localmax(long int *****results, short int file_number, short int current_kmer_length,
                   short int shortest_kmer, short int longest_kmer_counted, short int current_gap_position,
@@ -501,12 +553,15 @@ short int lm_Localmax(long int *****results, short int file_number, short int cu
                         }
                     }
                     current_gap_position = true_gap_position;
+                    if (!lm_gap_selection_ok(results, file_number, current_kmer_length,
+                                             true_gap_position, true_gap_length, current_kmer)) return 0;   /* ADDED */
                     return 1;
                 }
 
 /* ----- copied from localmax-motif.c lines 1692-1767 (lm_allocate_5d_results) ----- */
 uint64_t***** lm_allocate_5d_results(int shortest_kmer, int longest_kmer, int broader_gaps) {
     uint64_t***** results = malloc(LM_NUM_FILES * sizeof(uint64_t****));
+    lm_gs_kmin = shortest_kmer; lm_gs_kmax = longest_kmer;   /* ADDED: range the gap filter may index */
     
     for (int f = 0; f < LM_NUM_FILES; f++) {
         results[f] = malloc((longest_kmer + 1) * sizeof(uint64_t***));

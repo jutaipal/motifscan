@@ -48,6 +48,13 @@ void tss_ext_set_shard_lambda(double lam) { se_shard_lambda = lam; }
    col > 0 = every added position's 4 excesses must reject its composition null by a G test above this cutoff;
    mt = 1 widens the z gate for the number of candidates of that length (z^2 + 2 ln 4^a). */
 static int se_shard_null = 0, se_shard_smooth = 1, se_shard_mt = 0;
+/* ADDED: the multiple-testing widening pays for the 4^a base assignments but not for the gap configurations
+   enumerated by se_move_gaps. With a flat partner distribution the largest of those configurations is high by
+   sqrt(2 ln M) on its own, so the gap enumeration has to be counted in M as well. se_gap_mult[a] holds the
+   number of gap configurations the search visits at added length a for the current seed. */
+static int se_shard_gapmt = 0;
+static long se_gap_mult[64];
+void tss_ext_set_shard_gapmt(int on) { se_shard_gapmt = on; }
 static double se_shard_col = 0.0, se_shard_ic = 0.0, se_shard_f[4] = {.25, .25, .25, .25};
 void tss_ext_set_shard_ic(double bits) { se_shard_ic = bits; }   /* ADDED: minimum information per added position */
 /* ADDED: parent-anchored null. The seed-anchored null E0 / 4^a inherits whatever the earlier added positions
@@ -1439,6 +1446,13 @@ void se_Set_original_kmer_value(const char* sequence, SE_SingleAndTripleGapKmer*
    }
 }
 
+static void se_count_gap_configs(const SE_SingleAndTripleGapKmer *init)
+{
+    for (int i = 0; i < 64; i++) se_gap_mult[i] = 0;
+    SE_SingleAndTripleGapKmer g = *init;
+    do { if (g.added_length >= 0 && g.added_length < 64) se_gap_mult[g.added_length]++; } while (se_move_gaps(&g));
+}
+
 // Get gap info from sequence and set kmer value
 void se_Set_original_gap_info_and_init(const char* sequence, SE_SingleAndTripleGapKmer* g, short int max_length, short int input_kmer_number) {
     g->added_length = 0;
@@ -2136,6 +2150,7 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
         SE_MergedKmer merged_kmer;
         SE_SingleAndTripleGapKmer gap_iter;
         se_Set_original_gap_info_and_init(h->table.entries[l].sequence, &gap_iter, h->max_ext, l);
+        if (se_shard_gapmt) se_count_gap_configs(&gap_iter);   /* ADDED: gap configurations for this seed */
         qsort(counts[0][0][0][0][0][0] + 2, counts[0][0][0][0][0][0][1] - 1, sizeof(long int), se_compare_longs);
         short int by1_extended_kmer_has_higher_counts = 0;
         long S = h->occ[1][l], B = h->occ[0][l];
@@ -2176,6 +2191,9 @@ int tss_ext_collect(void *hv, long print_cutoff, double length_diff_cutoff, int 
                     if (se_cond_mode == 2) {   /* ADDED: beats the seed beyond noise: score > z x sd (Poisson, raw counts) */
                         double zz = se_cond_z;
                         if (se_shard_mt) zz = sqrt(zz * zz + 2.0 * log(4.0) * gap_iter.added_length);
+                        /* ADDED: pay for the gap configurations searched as well as the base assignments */
+                        if (se_shard_gapmt && se_gap_mult[gap_iter.added_length] > 1)
+                            zz = sqrt(zz * zz + 2.0 * log((double)se_gap_mult[gap_iter.added_length]));
                         higher_than_original = se_shard_score(counts, &gap_iter) >
                             zz * sqrt(signal_count + se_shard_lambda * se_shard_lambda * background_count + 1.0)
                             && se_shard_columns_informative(counts, &gap_iter);

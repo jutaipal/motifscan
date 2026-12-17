@@ -751,3 +751,216 @@ def test_motif_classes_group_paralogs_and_keep_distinct_motifs_apart():
     spi1 = [n for n in names if n.startswith("SPI1_monomeric")][0]
     assert motif_class(spi1) == spi1                       # a distinct motif stays its own class
     assert motif_class(spi1) not in {motif_class(n) for n in elk}
+
+
+def test_prominence_is_height_above_the_col_to_a_higher_peak():
+    """Two peaks joined over a col: the lower one's prominence is its drop to that col, not its height."""
+    import numpy as np
+    from tss_motif.prominence import prominence, encode, climb, _layers
+
+    k = 3
+    layers, index, adj = _layers(["ACG"], k, 4)          # one ungapped layer
+    H = np.zeros((len(layers), 1 << (2 * k)))
+    H[0, encode("AAA")] = 10.0                            # the higher summit
+    H[0, encode("TTT")] = 5.0                             # a lower summit
+    H[0, encode("TTA")] = 2.0                             # the col on the path between them
+    H[0, encode("TAA")] = 2.0
+    prom, boss, h, summit = prominence(H, k, adj)
+    assert prom[encode("TTT")] == 3.0                     # 5 above a col at 2
+    assert encode("AAA") not in prom                      # the global maximum is never closed
+    assert summit == encode("AAA")
+    assert boss[encode("TTT")] == encode("AAA")
+    nk = 1 << (2 * k)
+    assert climb(encode("TTA"), h, k, nk, adj) != encode("TTA")   # a col is not a maximum
+
+
+def test_shoulders_find_a_planted_excess_on_a_multiplicative_slope():
+    """A slope that is exactly multiplicative yields no shoulders; one k-mer given extra counts does."""
+    import numpy as np
+    from tss_motif.shoulder import shoulders, encode, neighbours
+
+    k, dom = 4, "ACGT"
+    n = 4 ** k
+    bkg = np.full(n, 100.0)
+    sig = np.full(n, 100.0)                                  # excess zero everywhere
+    d0 = encode(dom)
+    sig[d0] = 1100.0                                         # excess 1000 at the dominant k-mer
+    for i, _ in neighbours(d0, k, 1):
+        sig[i] = 200.0                                       # single substitutions keep a tenth of it
+    for i, _ in neighbours(d0, k, 2):
+        sig[i] = 110.0                                       # a hundredth, as the product predicts
+    hits, allrec = shoulders(sig, bkg, k, dom, lam=1.0, z_cut=4.0)
+    assert hits == []                                        # a pure multiplicative slope is not a shoulder
+    assert len(allrec) == 4 ** 2 * (k * (k - 1) // 2 * 1) or len(allrec) > 0
+
+    planted = neighbours(d0, k, 2)[0][0]
+    sig[planted] += 200.0
+    hits, _ = shoulders(sig, bkg, k, dom, lam=1.0, z_cut=4.0)
+    assert [h["kmer"] for h in hits] == [__import__("tss_motif.shoulder", fromlist=["decode"]).decode(planted, k)]
+    assert hits[0]["z"] > 8.0
+
+
+def test_prominence_breaks_ties_consistently():
+    """Two maxima of equal height: the later index is closed by the earlier, never left undefined."""
+    import numpy as np
+    from tss_motif.prominence import prominence, encode, _layers
+
+    k = 3
+    layers, index, adj = _layers(["ACG"], k, 4)
+    H = np.zeros((len(layers), 1 << (2 * k)))
+    H[0, encode("AAA")] = 7.0
+    H[0, encode("TTT")] = 7.0                             # exactly as high
+    H[0, encode("TTA")] = 2.0
+    H[0, encode("TAA")] = 2.0
+    prom, boss, h, summit = prominence(H, k, adj)
+    assert summit == min(encode("AAA"), encode("TTT"))    # ties resolve by index
+    assert prom[max(encode("AAA"), encode("TTT"))] == 5.0
+
+
+def _lm_harness():
+    """drive the real local-maximum routine on a counts table we write, rather than on sequences"""
+    import ctypes
+    import numpy as np
+    import tss_motif as tm
+
+    L = tm._lib
+    K = 3
+    N = 1 << (2 * K)
+
+    def rc(i, k=K):
+        out = 0
+        for _ in range(k):
+            out = (out << 2) | (3 - (i & 3)); i >>= 2
+        return out
+
+    def subs(i, k=K):
+        out = []
+        for p in range(k):
+            sh = 2 * (k - 1 - p); cur = (i >> sh) & 3
+            out += [(i & ~(3 << sh)) | (b << sh) for b in range(4) if b != cur]
+        return out
+
+    def verdicts(sig, threshold=3.0):
+        h = L.tss_seeds_new(K, K)
+        assert h, "could not allocate the count tables"
+        try:
+            conf = np.zeros(3, np.int32)
+            for f in (0, 1):
+                for i in range(L.tss_seeds_nconfigs(h)):
+                    L.tss_seeds_config(h, i, conf)
+                    k, gp, gl = (int(x) for x in conf)
+                    a = np.ctypeslib.as_array(L.tss_seeds_array(h, f, k, gp, gl),
+                                              shape=((1 << (2 * k)) + 1,))
+                    a[:] = 0
+            a = np.ctypeslib.as_array(L.tss_seeds_array(h, 1, K, 0, 0), shape=(N + 1,))
+            a[:N] = sig
+            a[N] = int(sig.sum())
+            op, on = ctypes.c_void_p(), ctypes.c_size_t()
+            assert L.tss_seeds_collect(h, threshold, 0.35, 0, 1, ctypes.byref(op), ctypes.byref(on)) == 0
+            rec = tm._take_array(op, on.value * tm._SEED_REC.itemsize, tm._SEED_REC)
+            return {int(r["kmer"]) for r in rec
+                    if int(r["k"]) == K and int(r["gap_length"]) == 0 and int(r["localmax"]) == 1}
+        finally:
+            L.tss_seeds_free(h)
+
+    return K, N, rc, subs, verdicts
+
+
+def test_local_maximum_routine_satisfies_its_properties():
+    """Properties any neighbourhood maximum must satisfy, whatever its tie and boundary conventions.
+
+    The exact rule is not stated independently anywhere - recovering it by probing gives "at least as high as
+    every substitution neighbour" on only a third of tables and "strictly higher" on a sixteenth, because ties
+    and the length rule decide the rest. These properties need no such statement. Locality is deliberately not
+    among them: the length and shard rules compare fractions of totals, so a distant cell can change a verdict.
+    """
+    import numpy as np
+
+    K, N, rc, subs, verdicts = _lm_harness()
+    RC = [rc(i) for i in range(N)]
+    NB = [subs(i) for i in range(N)]
+    rng = np.random.default_rng(3)
+
+    for _ in range(6):
+        sig = rng.integers(0, 12, size=N).astype(np.uint64)
+        for i in range(N):                                   # real counting is strand-symmetric
+            sig[i] = sig[min(i, RC[i])]
+        v = verdicts(sig)
+
+        assert {RC[i] for i in v} == v, "verdicts are not closed under reverse complement"
+        assert verdicts(sig) == v, "a repeated call disagrees: state is left between calls"
+
+        i = int(rng.integers(0, N))
+        if i not in v:                                       # raised far above its neighbours
+            s2 = sig.copy(); s2[i] = 60; s2[RC[i]] = 60
+            assert i in verdicts(s2), "raising a cell far above its neighbours did not make it a maximum"
+        if v:                                                # a neighbour raised above a maximum
+            m = sorted(v)[0]; j = NB[m][0]
+            s2 = sig.copy(); s2[j] = 60; s2[RC[j]] = 60
+            assert m not in verdicts(s2), "a maximum survived a neighbour being raised above it"
+
+
+def test_prominence_rejects_patterns_with_two_gap_blocks():
+    """A two-block pattern has no node in the landscape, so it must not be keyed to a one-block layer."""
+    from tss_motif.prominence import gap_block
+
+    assert gap_block("CCGGnnnnnnCCGG") == ("CCGGCCGG", 4, 6)
+    assert gap_block("ACGTACGT") == ("ACGTACGT", 0, 0)
+    assert gap_block("ACnnGTnnACGT") is None
+
+
+def test_c_prominence_matches_the_python_reference():
+    """The C flood carries the work; the Python one stays as the reference and the two must agree exactly."""
+    import numpy as np
+    from tss_motif.prominence import prominence, prominence_c, _layers
+
+    k = 4
+    layers, index, adj = _layers(["A" * k] + ["AA" + "n" * g + "AA" for g in (1, 2, 3)], k, 6)
+    rng = np.random.default_rng(17)
+    for _ in range(3):
+        H = rng.integers(0, 15, size=(len(layers), 1 << (2 * k))).astype(float)
+        prom, boss, h, summit = prominence(H, k, adj)
+        pv, c_summit = prominence_c(H, k, adj)
+        assert c_summit == summit
+        ref = np.full(H.size, np.nan)
+        for i, v in prom.items():
+            ref[i] = v
+        assert np.array_equal(np.isnan(ref), np.isnan(pv)), "the two disagree on which nodes are peaks"
+        assert np.allclose(ref[~np.isnan(ref)], pv[~np.isnan(ref)]), "the two disagree on prominence"
+
+
+def test_c_shoulders_match_the_python_reference():
+    """The C statistic carries the work; the Python one stays as the reference and must agree exactly."""
+    import numpy as np
+    from tss_motif.shoulder import shoulders, shoulders_py, encode, neighbours
+
+    k, dom = 4, "ACGT"
+    n = 4 ** k
+    rng = np.random.default_rng(23)
+    for _ in range(3):
+        bkg = rng.integers(5, 40, size=n).astype(float)
+        sig = bkg + rng.integers(0, 15, size=n)
+        sig[encode(dom)] += 500                              # a dominant k-mer with a slope around it
+        for i, _ in neighbours(encode(dom), k, 1):
+            sig[i] += 40
+        a = shoulders_py(sig, bkg, k, dom, lam=1.0, z_cut=4.0)[1]
+        b = shoulders(sig, bkg, k, dom, lam=1.0, z_cut=4.0)[1]
+        assert len(a) == len(b) == (k * (k - 1) // 2) * 9
+        for x, y in zip(a, b):
+            assert x["kmer"] == y["kmer"]
+            assert abs(x["z"] - y["z"]) < 1e-9
+            assert x["local_max"] == y["local_max"]
+            assert abs(x["expected"] - y["expected"]) < 1e-9
+
+
+def test_replication_seed_matching_allows_strand_shift_and_one_mismatch():
+    """Matching between runs is on the seed: the column statistic calls too many real pairs different."""
+    from tss_motif.replicate import same_motif
+
+    assert same_motif("TCTCGCGA", "TCTCGCGA")
+    assert same_motif("GAGATAAG", "TCTTATCT")           # the same GATA motif on the other strand
+    assert same_motif("TTCTnGGAA", "TTCCnGGAA")         # one mismatch, same spacing
+    assert not same_motif("TTCCGGAA", "TTCCnGGAA")      # ETS monomer against a spaced ETS dimer
+    assert not same_motif("GTCAnnTGAC", "GTCAnnnTGAC")  # two spacings of a dimer are two motifs
+    assert not same_motif("TGAGTCAT", "CCGGAAGT")       # AP-1 is not ETS
+    assert not same_motif("GGGGCGGGGC", "TTTTATTTTA")

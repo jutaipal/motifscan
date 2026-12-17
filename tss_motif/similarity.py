@@ -146,18 +146,15 @@ def align_offset(query, target):
     this works for any pair, not only against the database."""
     import ctypes
     import numpy as _np
-    from . import _lib, register_motifs, clear_motifs
+    from . import _lib, _temp_motifs
     q = _np.ascontiguousarray(query, float)
-    ids = register_motifs([("target", _np.ascontiguousarray(target, float))])
-    try:
+    with _temp_motifs([("target", _np.ascontiguousarray(target, float))]) as ids:   # FIX: restores the user's
         w = q.shape[1]
         st, pos = ctypes.c_int(), ctypes.c_int()
         ps = _np.zeros(w)
         orient = _np.zeros(4 * w)
         rc = _lib.tss_best_match_align(q.ravel().copy(), w, ids[0], ctypes.byref(st), ctypes.byref(pos), ps,
                                        orient)
-    finally:
-        clear_motifs()
     return None if rc else (int(pos.value) - w, int(st.value))
 
 

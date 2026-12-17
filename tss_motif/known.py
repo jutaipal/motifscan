@@ -1,6 +1,7 @@
 """Known motifs on the same sequences as de novo discovery: scan a motif database (or a chosen subset) over
 the signal and the background, and report each motif's enrichment. Same sequences, same regions and the same
 scanner as `scan_genome`, so the numbers sit next to autoseed's own output rather than beside a separate run."""
+import gzip
 import os
 import tempfile
 import numpy as np
@@ -14,11 +15,14 @@ def _as_fasta(path, tmp):
     """a plain sequence file (one read per line, as SELEX / STARR-seq reads) is written out as FASTA so the
     genome scanner can read it; a FASTA path is used as it is"""
     with open(path, "rb") as fh:
+        magic = fh.read(2)
+    op = gzip.open if magic == b"\x1f\x8b" else open   # FIX: gzip input, which scan_genome reads itself
+    with op(path, "rb") as fh:
         head = fh.read(1)
     if head == b">":
         return path, None
     out = os.path.join(tmp, os.path.basename(path) + ".fa")
-    with open(path) as src, open(out, "w") as dst:
+    with op(path, "rt") as src, open(out, "w") as dst:
         for i, line in enumerate(src):
             s = line.strip()
             if s:
@@ -41,9 +45,12 @@ def _read_matrices(spec):
                     if rows:
                         out.append((name or "motif%d" % (len(out) + 1), np.asarray(rows, float))); rows = []
                     name = line[1:].strip(); continue
-                v = [float(x) for x in line.replace("[", " ").replace("]", " ").split()
-                     if x.replace(".", "", 1).replace("-", "", 1).replace("e", "", 1).isdigit() or
-                     x.replace(".", "", 1).lstrip("-").replace("e-", "", 1).replace("e+", "", 1).isdigit()]
+                v = []                                  # FIX: the chain of string edits this replaces
+                for x in line.replace("[", " ").replace("]", " ").split():   # dropped 1E-3, +5 and the like
+                    try:
+                        v.append(float(x))
+                    except ValueError:
+                        pass
                 if v:
                     rows.append(v)
                 if len(rows) == 4:
@@ -85,12 +92,13 @@ def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_
     background rate (Poisson), which is the same subtraction-not-division logic used for seeds.
     Returns dict: table (KNOWN_DTYPE, sorted by z), summary.
     """
-    from . import scan_genome, register_motifs, clear_motifs
+    from . import scan_genome, _temp_motifs
     own = motifs is not None and not isinstance(motifs, (str, bytes)) and \
         not all(isinstance(m, (str, int, np.integer)) for m in motifs)
     if own or (isinstance(motifs, (str, bytes)) or hasattr(motifs, "__fspath__")):
         mats = _read_matrices(motifs)                   # your own matrices: registered with the C scanner,
-        motifs = register_motifs(mats)                  # so they are scanned exactly like database motifs
+        temp = _temp_motifs(mats)                       # so they are scanned exactly like database motifs
+        motifs = temp.__enter__()                       # FIX: the user's own registration is restored below
         own = True
     tmp = tempfile.mkdtemp(prefix="tss_known_")
     try:
@@ -106,7 +114,7 @@ def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_
             os.unlink(os.path.join(tmp, f))
         os.rmdir(tmp)
         if own:
-            clear_motifs()
+            temp.__exit__(None, None, None)             # FIX: was clear_motifs(), which wiped the user's own
     tab = S["motifs"]                                   # dict of arrays, or a structured array
     names = [str(x) for x in tab["name"]]
     widths = [int(x) for x in tab["width"]]
@@ -130,9 +138,10 @@ def _table(names, widths, cs, cb, bs, bb, frac, score, min_fold, top, denovo):
     rows["signal_per_kb"] = 1000.0 * cs / bs
     rows["background_per_kb"] = 1000.0 * rate_b
     with np.errstate(divide="ignore", invalid="ignore"):
-        rows["fold"] = np.where(exp > 0, cs / np.where(exp > 0, exp, 1), np.inf)
+        rows["fold"] = np.where(exp > 0, cs / np.where(exp > 0, exp, 1),
+                                np.where(cs > 0, np.inf, np.nan))       # FIX: no hits either side is not enrichment
     rows["z"] = (cs - exp) / np.sqrt(exp + 1.0)
-    keep = rows["fold"] >= float(min_fold)
+    keep = (rows["fold"] >= float(min_fold)) | (np.isnan(rows["fold"]) & (float(min_fold) <= 0))   # FIX
     rows = rows[keep]
     rows = rows[np.argsort(-rows["z"], kind="stable")]
     if top:

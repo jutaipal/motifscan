@@ -3,9 +3,9 @@
 **Documentation: [docs/GUIDE.md](docs/GUIDE.md)** — installation, all functions and parameters, region masks
 (peaks / promoters / repeats), examples. Runnable examples: `python examples/run_examples.py`.
 
-TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,260 motifs), k-mer counting, de novo motif
+TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,987 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.6.0; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.9.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Theoretical basis
@@ -121,6 +121,20 @@ bg = tm.gc_matched_background("hg38.fa.gz", "promoters.bed", per_region=10)  # G
 tm.autoseed("hg38.fa.gz", "hg38.fa.gz", signal_regions="promoters.bed", background_regions=bg["regions"])
 #   seeds ranked by excess and count_threshold="auto" by default; CpG correction "local" for genomic regions
 #   dinucleotide_correction=False / "site" / "local", dinucleotide_table=4x4 counts, local_prior=200
+
+# prominence: height of each motif's k-mer maximum above the col joining it to a higher one (off by default)
+a = tm.autoseed("peaks.fa", "background.fa", shoulder=3)       # prominence is on by default, shoulder is not
+a["motifs"][0]["prominence"], a["shoulders"][0]["candidates"]   # a flank scores 0; shoulders listed separately
+#   prominence="sort" orders the motifs by it, prominence=False skips it; both statistics are computed in C
+
+# gold / silver / bronze: every motif is tiered by whether both halves of the data find it too
+a = tm.autoseed("peaks.fa", "background.fa")
+a["motifs"][0]["tier"]                    # gold: both halves agree, silver: only the whole run, bronze: shoulder
+a = tm.autoseed("peaks.fa", "background.fa", fast=True)        # skip the two half runs, about twice as fast
+#   matrices always come from the whole run; the halves only vote, and need enough peaks to be informative
+#   prominence separates planted motifs from chance maxima in simulation, but on real peaks it orders no
+#   better than the pipeline and drops distinct matched motifs, so it is a diagnostic, not a filter
+#   shoulder candidates are weaker motifs on the slope of the strongest, found without their own local maximum
 
 # motifs from model attributions (DeepLIFT/DeepSHAP, chromBPNet .h5): activators and repressors, no seqlets
 x, s = tm.load_attributions("shap.h5"); r = tm.attribution_motifs(x, s, sign="both", threads=8)

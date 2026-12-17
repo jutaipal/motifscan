@@ -1,5 +1,119 @@
 # Changes
 
+## v1.9.0 (2026-12-17)
+
+### New
+- Every reported motif now carries the topographical prominence of its k-mer local maximum, computed by
+  default. The ordering is unchanged: `prominence="sort"` reorders by it and `prominence=False` skips the
+  computation. Prominence is the height above the highest col joining the maximum to any higher one, found by
+  flooding the k-mer graph over the gap configurations the motifs use. A chance maximum on the flank of a real
+  motif is shallow by construction, so the statistic needs no background model and no threshold. On simulated
+  data a planted monomer scores 721 and a planted dimer 58 against 3-11 for six chance maxima built from one
+  enriched half beside a flat partner. `tss_motif.prominence.motif_prominence()` is the standalone entry
+  point. The counts come from the seed search rather than a second pass: `find_seeds(keep_heights=True)`
+  returns the excess per gap configuration while the tables are still allocated, and the flooding is in C
+  (`src/prominence.c`, 0.25 s for 852k nodes against 9.0 s in Python). Together these make it free: 109 s with
+  it against 110 s without on a 2000-peak ATAC set. The Python implementation stays in the package as the
+  reference the tests compare against, node for node.
+- `autoseed(shoulder=n)` reports weaker motifs sitting on the slope of the n strongest motifs, which need not
+  form local maxima of their own. The multiplicative no-interaction rule is applied to the motif-derived
+  excess rather than to enrichment, `e_expected = e(S) r_p(b1) r_q(b2)` with the background added back,
+  because on enrichment a single planted motif produced 122 false shoulders out of 252 and on the excess scale
+  none. Nothing is subtracted from the counts: the expectation is a prediction from the dominant k-mer's own
+  slope. The statistic is in C (`src/shoulder.c`) with the Python version kept as the reference;
+  `tss_motif.shoulder.find_shoulders()` is the standalone entry point. It is off by default. The statistic
+  itself is sound - no candidate above z = 4 in 2436 tests across two nulls, and it recovers motifs the
+  pipeline reports as separate maxima (GATA at z = 11.3, ETV7 at z = 8.7) - but inspecting what it returns
+  shows the candidates are overwhelmingly the neighbourhood of the motif they sit beside. Of 78 candidates
+  examined across K562, GM12878 and Sahu, most are duplicates of a reported motif, the same TF as one, or a
+  variant one or two columns past the redundancy cutoff; in the Sahu set none was a new factor, and its best-
+  scoring candidate, `CCGGAAAC` at POU1F1 0.90, is one column from the reported ETS motif `CCGGAAGT` and
+  carries the POU1F1 name only because the database match says so. It also costs about a quarter of the run on
+  genomic data (87 s to 108 s on a 2000-peak ATAC set) for its own pass of k-mer counting. Worth having to
+  inspect a particular motif's neighbourhood, not worth running by default.
+- Motifs are now tiered by replication, by default. `autoseed` runs the whole dataset and then each half of
+  it, and tags every motif gold when both halves find it too and silver when only the whole run does; shoulder
+  candidates are bronze. The motifs and their matrices always come from the whole run, where the counts are
+  best - the halves only vote. `fast=True` skips the two half runs and reports no tier: 113 s against 221 s on
+  K562 top-10k. `tss_motif.replicate.tiered_autoseed()` remains as a standalone entry point. Unlike every
+  single-run proxy tried this separates: on K562 top-10k 93% of gold motifs match the database against 50% of
+  silver, gold being the expected set - AP-1, SP, ETS, CREB, SPIB, BANP, GATA - and on the dimer simulation
+  gold is exactly the two planted motifs with all six chance maxima silver. A database match tiers nothing by
+  itself, since shoulder candidates sit beside well-characterised motifs and match best of the three (76%
+  against 55% for gold), and prominence does not either, since two of the most reproducible motifs sit on
+  flanks at prominence 0. It needs data to divide: on a 2000-peak set, where each half is 1000 peaks, the
+  separation nearly disappears.
+- Which replication scheme, measured on K562 top-10k, keratinocyte top-10k, K562-specific 2k and the Sahu
+  promoters: two independent halves separate best, and most cheaply. Averaged over the four sets the gold and
+  silver match rates are 79% and 38% for halves, against 70/35 for three 80% subsamples all agreeing, 73/38
+  for five all agreeing, 67/30 for four of five, and 60/35 for two of three - separations of 41, 35, 35, 36
+  and 26 points. Subsampling at 80% keeps more data in each vote but the subsamples overlap by about two
+  thirds, so agreeing tells you less; two disjoint halves are the stronger test, and they cost two runs rather
+  than three or five. Halves are also stricter, 15 gold against 20-26 on K562, so the choice is purity over
+  quantity. Discovery itself is unaffected either way: the reported motifs and their matrices always come from
+  the whole dataset, and only the vote is split.
+- Matching a motif between runs is on the seed, not the matrix, and the gap structure has to agree. The column
+  statistic is the wrong tool for it: on halves of a 10k peak set it calls 5 of 11 identically-seeded pairs
+  different, recovering 32% of a half's motifs where the seed rule recovers 60%, and the pairs it misses are
+  plain (TCTCGCGA against TCTCGCGA). The seed rule allows either strand, a shift of up to two positions and
+  one mismatched letter, but gap columns must line up with gap columns: TTCCGGAA and TTCCnGGAA are an ETS
+  monomer and a spaced ETS dimer, and GTCAnnTGAC and GTCAnnnTGAC are two spacings of one dimer, so none of
+  these is the same motif.
+
+- How deep the shoulder should look was measured on twelve datasets (Sahu STARR-seq promoters, four ENCODE
+  top-10k sets, five cell-type-specific sets, shared peaks, GENCODE promoters) by running each with ten
+  dominants and slicing the result. Counting a candidate as a gain when it matches the database at 0.3 or
+  better and differs from every reported motif by the column statistic, the yield per dominant is flat with
+  depth: 1.83 at the first, then 2.28, 2.27 and 2.25 at depths 3, 5 and 10, and the tenth-ranked motif yields
+  as many as the first (27 against 22 over the twelve sets). A process that found new factors would decay with
+  depth; a flat yield says the criterion is met by the neighbourhood structure around any strong motif. Depth
+  therefore buys a longer advisory list, not a better one - 7.7 candidates per dataset at depth 1, 24 at depth
+  3, 70 at depth 10 - so the default stays at three. The threshold stays at z = 4: with ten dominants the
+  nulls produced nothing above it in 2436 tests, the highest being 3.16 in random sequence and 3.07 in halved
+  genomic windows.
+
+### Measured on eight datasets (Sahu STARR-seq promoters, four ENCODE top-10k sets, two cell-type-specific
+### 2k sets, GENCODE promoters)
+- Prominence is not an improvement as an ordering: precision at 10 against the motif database is better on
+  two sets, worse on two and equal on four. It must not be used as a filter: of the motifs it would drop as
+  flanks, every one that matched the database is distinct from all other reported motifs by the package's own
+  column statistic, including CREB3L4 at 0.81, FIGLA at 0.84 and IRX1 at 0.47. That is why prominence is
+  reported but never reorders the list unless asked and never drops a motif.
+- The shoulder does add candidates: of 20 checked, 18 differ from the dominant motif and 17 from every motif
+  the run reported, among them POU1F1 at 0.90 in the Sahu set and JDP2 at 0.77 and ATF3 at 0.73 in K562.
+  These are matrices the local-maximum search never reaches, so they are reported for inspection rather than
+  accepted automatically.
+
+### Fixed
+- Internal helpers wiped the user's registered matrices. `column_difference`, `compare_motifs`,
+  `align_offset`, `known_motifs` with your own matrices and three helpers in `autoseed` registered temporary
+  matrices and then called `clear_motifs()`, deleting whatever the user had registered and leaving their
+  indices pointing at nothing. `register_motifs` now records the registration and the new `_temp_motifs`
+  context manager puts it back afterwards, on exceptions too.
+- `best_motif(database="all")` and `database="bestmotif"` searched the user's registered matrices as well as
+  the inlined database, so a registered copy of a database motif tied with the real entry. They now cover the
+  inlined database only; naming a registered matrix explicitly still works.
+- `known_motifs` raised UnicodeDecodeError on a gzipped input file, although `scan_genome` reads `.gz`
+  itself. Gzip is now detected by its magic number and read with `gzip.open`.
+- Per-motif `frac_cutoffs` and `score_cutoffs` did not accept the name of a registered motif, though
+  selecting one by name has worked since 1.8.0.
+- `known_motifs` reported `fold = inf` for a motif with no hits in either the signal or the background, so it
+  passed any `min_fold` filter. Such a row now reports `nan` and is kept only when no fold filter is set;
+  `fold` stays `inf` when there are signal hits and no background hits.
+- The fallback matrix reader used without motifteach dropped numeric tokens such as `1E-3` and `+5`, silently
+  shortening a row rather than failing. Every token that parses as a float is now read.
+- `tests/test_genome.py` hard-coded `INLINED_MOTIFS[1260]` and failed since the table grew to 1987 entries.
+  The README said 1,260 motifs and version 1.6.0.
+- `tests/test_fixes_2026_12.py` (new) covers all of the above and prints ALL OK.
+
+- Prominence tie handling, found by checking the flooding against the definition computed independently as a
+  widest-path threshold sweep. A node on a plateau was absorbed silently and then reported with its full
+  height, putting it at the top of the list, and when two peaks had exactly equal height which one closed the
+  other depended on set iteration order, so their prominences could swap. Equal heights now break by index,
+  giving a strict total order, and the flooding matches the definition exactly.
+- The shoulder chose its dominant motif after the prominence sort, so the two options interacted; it now
+  takes it from the pipeline's own order.
+
 ## v1.8.0 (2026-12-14)
 
 ### New

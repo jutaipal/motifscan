@@ -137,7 +137,7 @@ _ERR = {-1: "out of memory", -2: "invalid arguments", -3: "motif index out of ra
         -6: "FASTA record longer than 4,294,967,295 bases", -10: "cannot open FASTA file"}
 
 
-__version__ = "1.8.0"                                 # ADDED: stamped into written .svg files
+__version__ = "1.9.0"                                 # ADDED: stamped into written .svg files
 
 
 def motif_names():
@@ -191,7 +191,9 @@ def register_motifs(matrices, names=None):
     flat = np.ascontiguousarray(np.concatenate([m.ravel() for m in mats]), float)
     rc = _lib.tss_motifs_set_extra(len(mats), widths, blob, flat)
     if rc != len(mats):
+        _REGISTERED.clear()                             # FIX: the C side cleared itself on failure
         raise RuntimeError("register_motifs failed (%d)" % rc)
+    _REGISTERED[:] = list(zip(nms, mats))               # FIX: kept so a temporary registration can restore it
     base = len(_NAMES)
     return list(range(base, base + len(mats)))
 
@@ -199,6 +201,41 @@ def register_motifs(matrices, names=None):
 def clear_motifs():
     """remove matrices registered with register_motifs"""
     _lib.tss_motifs_clear_extra()
+    _REGISTERED.clear()                                 # FIX
+
+
+_REGISTERED = []                                        # FIX: [(name, matrix)] the user currently has registered
+
+
+class _temp_motifs:
+    """FIX: register matrices for internal use, then put back whatever the user had registered, on errors too.
+
+    The helpers used to call register_motifs() and then clear_motifs(), which deleted the user's own
+    registration and left their indices pointing at nothing.
+    """
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+        self.saved = []
+
+    def __enter__(self):
+        self.saved = list(_REGISTERED)
+        return register_motifs(self.pairs)
+
+    def __exit__(self, *exc):
+        if self.saved:
+            register_motifs(self.saved)
+        else:
+            clear_motifs()
+        return False
+
+
+def _extra_index():
+    """ADDED: {name -> index} for the matrices registered with register_motifs, so they can be scanned and
+    selected by name like database entries."""
+    n = _lib.tss_motifs_total_count()
+    base = len(_NAMES)
+    return {_motif_name(i): i for i in range(base, n)}
 
 
 def _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, default_frac):
@@ -217,7 +254,9 @@ def _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, default_frac):
             elif n in _INDEX:
                 i = _INDEX[n]
             else:
-                raise ValueError("motif name not found (exact match required): %s" % n)
+                i = _extra_index().get(n, -1)              # ADDED: matrices added by register_motifs
+                if i < 0:
+                    raise ValueError("motif name not found (exact match required): %s" % n)
             if i in sel:
                 raise ValueError("motif listed twice: %s" % (n,))
             sel.append(i)
@@ -239,12 +278,13 @@ def _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, default_frac):
         raise ValueError("motif in both frac_cutoffs and score_cutoffs: %s" % n)
     for d, flag in ((frac_cutoffs, 0), (score_cutoffs, 1)):
         for n, v in d.items():
-            if n not in _INDEX or _INDEX[n] not in pos:
+            k = _INDEX.get(n, _extra_index().get(n))    # FIX: registered motif names too
+            if k is None or k not in pos:
                 raise ValueError("cutoff given for a motif that is not selected: %s" % n)
             v = float(v)
             if flag == 0 and not 0 <= v <= 1:
                 raise ValueError("frac cutoff for %s must be within 0..1" % n)
-            cut[pos[_INDEX[n]]], iss[pos[_INDEX[n]]] = v, flag
+            cut[pos[k]], iss[pos[k]] = v, flag          # FIX
     return np.array(sel, np.int32), cut, iss
 
 
@@ -448,7 +488,8 @@ def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=No
 
     raw_all = hitsarr.reshape(nm, 2, REL_N)
     pot_w = potarr.reshape(MAX_WIDTH + 1, REL_N)
-    widths = _WIDTHS[sel]
+    widths = np.array([_WIDTHS[k] if k < len(_WIDTHS) else _lib.tss_motif_width(k)
+                       for k in sel], np.int32)      # ADDED: registered matrices are past the static table
     used = np.unique(widths)
     anypot = (pot_w[used] > 0).any(axis=0)
     if not anypot.any():
@@ -689,7 +730,7 @@ def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, l
                markov_order=None, signal_regions=None, background_regions=None, exclude=None,
                background_exclude=None, pad=0, summit=None, non_acgt="split", smooth=False, background_correction=True, sort="signal",
                top=None, all_kmers=False, threads=None, max_memory_gb=8.0, _legacy_scale=False,
-               length_rule="ratio", z=4.0):
+               length_rule="ratio", z=4.0, keep_heights=False):
     """Local maximum k-mers (seeds) enriched in signal over background, as localmax-motif.
 
     length_rule   how k-mers of different length are compared in the local-maximum test.
@@ -781,6 +822,22 @@ def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, l
         if rc != 0:
             raise MemoryError("out of memory collecting seeds")
         rec = _take_array(op, on.value * _SEED_REC.itemsize, _SEED_REC)
+        heights = None
+        if keep_heights:            # ADDED: excess per gap configuration, while the count tables still exist
+            # one float64 array per gap configuration at max_k, about 21 MB at max_k=8 and 16 times that at
+            # max_k=10; the copies are made here because the tables are freed when the handle is released
+            heights = {}
+            conf = np.zeros(3, np.int32)
+            for i in range(_lib.tss_seeds_nconfigs(h)):
+                _lib.tss_seeds_config(h, i, conf)
+                kk, gp, gl = (int(x) for x in conf)
+                if kk != max_k:
+                    continue
+                n = 1 << (2 * kk)
+                sig = np.ctypeslib.as_array(_lib.tss_seeds_array(h, 1, kk, gp, gl), shape=(n + 1,))
+                bg = np.ctypeslib.as_array(_lib.tss_seeds_array(h, 0, kk, gp, gl), shape=(n + 1,))
+                lam = float(sig[n]) / max(float(bg[n]), 1.0)
+                heights[(gp, gl)] = sig[:n].astype(np.float64) - lam * bg[:n].astype(np.float64)
     finally:
         _lib.tss_seeds_free(h)
     if sort == "signal":
@@ -799,7 +856,7 @@ def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, l
         seeds["localmax"] = rec["localmax"].astype(bool)
     summary.update(min_k=min_k, max_k=max_k, count_threshold=count_threshold, length_cutoff=length_cutoff,
                    seeds=len(rec))
-    return {"seeds": seeds, "summary": summary}
+    return {"seeds": seeds, "heights": heights, "summary": summary}
 
 
 # ---------------------------------------------------------------- seed extension (seedextender)

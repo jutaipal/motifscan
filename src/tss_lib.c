@@ -761,3 +761,5 @@ int tss_get_softmask(void) { return seq_softmask; }
 #include "bgmatch.c"
 #include "bestmatch.c"
 #include "keepfeat.c"   /* ADDED: keep_features (genint -keepfeatures) */
+#include "prominence.c"  /* ADDED: topographical prominence of k-mer local maxima */
+#include "shoulder.c"    /* ADDED: shoulders of a dominant k-mer */

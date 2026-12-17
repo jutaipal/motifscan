@@ -1,4 +1,4 @@
-name	TF1	TF2	type	width	experiment	original_ref	name
+name	TF1	TF2	type	width	experiment	original_ref	motif_class
 VAX1_monomeric_HT-SELEX_ID-2845	VAX1		monomeric	8	HT-SELEX	Yin2017	VAX1_monomeric_HT-SELEX_ID-2845
 ETV4_monomeric_HT-SELEX_ID-0105	ETV4		monomeric	10	HT-SELEX	Jolma2013	ETV4_monomeric_HT-SELEX_ID-0105
 JDP2_EVX1_spacing_CAP-SELEX_ID-2682	JDP2	EVX1	spacing	17	CAP-SELEX	Xie2025	JDP2_EVX1_spacing_CAP-SELEX_ID-2682

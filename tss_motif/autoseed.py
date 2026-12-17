@@ -23,7 +23,7 @@ import math
 import numpy as np
 
 from . import (_lib, _prepare_regions, _threads, _region_summary, _ERR, find_seeds, extend_seeds,
-               register_motifs, clear_motifs)
+               register_motifs, clear_motifs, _temp_motifs)
 from .similarity import motif_similarity, similarity_as_autoseed, column_difference
 
 _IUPAC_OK = set("ACGTRYMKWSBDHVNn")
@@ -914,14 +914,13 @@ def _families(mots, cutoff, gapped=6, prefilter=0.3):
     pre = None
     if prefilter is not None and n > 1:
         try:
-            ids = register_motifs([("m%d" % i, c) for i, c in enumerate(cs)])
-            S = np.zeros((n, n))
-            for i, c in enumerate(cs):
-                out = np.zeros(n)
-                _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
-                                                np.array(ids, np.int32), n, out)
-                S[i] = out
-            clear_motifs()
+            with _temp_motifs([("m%d" % i, c) for i, c in enumerate(cs)]) as ids:   # FIX: restores on error too
+                S = np.zeros((n, n))
+                for i, c in enumerate(cs):
+                    out = np.zeros(n)
+                    _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                                    np.array(ids, np.int32), n, out)
+                    S[i] = out
             d = np.sqrt(np.clip(np.outer(np.diag(S), np.diag(S)), 1e-9, None))
             pre = S / d
         except Exception:
@@ -1338,6 +1337,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
              known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
+             prominence=True, shoulder=False, fast=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
              match_width=True, match_columns=True, column_normalise=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
@@ -1475,6 +1475,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     and %), iterations (seed path), svg), rejected (list: original_seed, reason), merged_svg, seeds
     (find_seeds result), extensions (extend_seeds best), summary. legacy=True: as the programs (see module doc).
     """
+    _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
     if seed_sort is None:                        # ADDED: default "excess" (enrichment), "signal" with legacy
         seed_sort = "signal" if legacy else "excess"
     if seed_sort not in ("signal", "excess") or (legacy and seed_sort != "signal"):
@@ -1535,7 +1536,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     # 1. seeds (autoseed: grep Localmax | sort -n -r -k5 | head -n top_n+1, then stable sort by signal, top_n)
     _fs = lambda rule: find_seeds(signal, background, min_k, max_k, count_threshold, length_cutoff,
                                   non_acgt=nacgt, length_rule=rule, z=z, sort=None, threads=nth,
-                                  _legacy_scale=legacy, **reg)
+                                  _legacy_scale=legacy, keep_heights=bool(prominence), **reg)
     fs = _fs(length_rule)                                # "both" applies the two rules to the same counts
     s = fs["seeds"]
     order = sorted(range(len(s["kmer"])), key=lambda i: s["kmer"][i].encode(), reverse=True)
@@ -1574,19 +1575,17 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     acc_self = []
 
     def _align_self(c):
-        ids = register_motifs([("self", c)])
-        out = np.zeros(1)
-        _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
-                                        np.array(ids, np.int32), 1, out)
-        clear_motifs()
+        with _temp_motifs([("self", c)]) as ids:                     # FIX: was register/clear_motifs
+            out = np.zeros(1)
+            _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                            np.array(ids, np.int32), 1, out)
         return float(out[0])
 
     def _align_to_accepted(c):
-        ids = register_motifs([("a%d" % i, a) for i, a in enumerate(accepted)] + [("q", c)])
-        out = np.zeros(len(ids))
-        _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
-                                        np.array(ids, np.int32), len(ids), out)
-        clear_motifs()
+        with _temp_motifs([("a%d" % i, a) for i, a in enumerate(accepted)] + [("q", c)]) as ids:   # FIX
+            out = np.zeros(len(ids))
+            _lib.tss_best_match_alignscores(np.ascontiguousarray(c, float).ravel().copy(), c.shape[1],
+                                            np.array(ids, np.int32), len(ids), out)
         qs = out[-1]
         return [out[i] / math.sqrt(max(acc_self[i] * qs, 1e-9)) for i in range(len(accepted))]
 
@@ -1854,6 +1853,34 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         for m in motifs:
             m["original_counts"] = shared_counts.get(m["original_seed"], {})
             m["refined_counts"] = shared_counts.get(m["refined_seed"], {})
+    shoulder_hits = None                                    # ADDED: shoulders of the strongest motifs
+    if shoulder and motifs:
+        from .shoulder import find_shoulders_many
+        want = 1 if shoulder is True else int(shoulder)      # True checks the strongest motif, an int the top n
+        doms = [m["refined_seed"] for m in motifs
+                if "n" not in m["refined_seed"] and len(m["refined_seed"]) == max_k][:want]
+        shoulder_hits = find_shoulders_many(signal, background, doms, k=max_k, threads=nth, non_acgt=non_acgt,
+                                            signal_regions=signal_regions,
+                                            background_regions=background_regions, exclude=exclude,
+                                            background_exclude=background_exclude, pad=pad, summit=summit)
+    if prominence and motifs:                               # ADDED: rank by topographical prominence
+        seed_list = [m["refined_seed"] for m in motifs]
+        if fs.get("heights"):                               # counted already by the seed search
+            from .prominence import prominence_from_heights
+            pv = prominence_from_heights(fs["heights"], seed_list, max_k)
+        else:
+            from .prominence import motif_prominence
+            pv = motif_prominence(signal, background, seed_list, k=max_k, threads=nth,
+                                  non_acgt=non_acgt, signal_regions=signal_regions,
+                                  background_regions=background_regions, exclude=exclude,
+                                  background_exclude=background_exclude, pad=pad, summit=summit)
+        for m in motifs:
+            m["prominence"] = pv.get(m["refined_seed"])
+        if prominence == "sort":            # ordering by prominence is opt-in: it is no better than the
+            motifs.sort(key=lambda m: -(m["prominence"] if m["prominence"] is not None else -1.0))
+    if not fast and motifs:                 # ADDED: gold when both halves of the data find it too
+        from .replicate import tier_by_halves
+        tier_by_halves(motifs, _call)
     summary = {"seeds": len(order), "extended_seeds": len(ext_seeds), "motifs": len(motifs),
                "dinucleotide_correction": dinuc,
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
@@ -1871,7 +1898,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         summary["families"] = nfam
         log("Families: %d for %d motifs (%s)" % (nfam, len(motifs),
             ", ".join("%s %s" % (m["label"], m["refined_seed"]) for m in motifs[:6]) + (" ..." if len(motifs) > 6 else "")))
-    out = {"motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
+    out = {"shoulders": shoulder_hits, "motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
            "seeds": seeds, "extensions": b, "summary": summary}
     if mode == "both":                                   # ADDED: the same sequences, scanned for known motifs
         out["known"] = known_table(out)

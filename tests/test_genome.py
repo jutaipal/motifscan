@@ -30,7 +30,7 @@ print("motif widths:", sorted(widths[pick].tolist()))
 
 # brute-force PWMs from the C source table (same normalisation/log-ratio formula)
 src = open(os.path.join(os.path.dirname(__file__), "..", "src", "tss_motif_heatmap_v2.c")).read()
-src = src.split("const InlinedMotif INLINED_MOTIFS[1260] =", 1)[1]
+src = re.split(r"const InlinedMotif INLINED_MOTIFS\[\d+\] =", src, maxsplit=1)[1]   # FIX: any table size
 tab = {n: (int(w), r) for n, w, *r in re.findall(
     r'\{\s*"([^"]+)",\s*(\d+),\s*\{\s*\{([^}]*)\},\s*\{([^}]*)\},\s*\{([^}]*)\},\s*\{([^}]*)\},?\s*\}\s*\}', src)}
 def lr(n):

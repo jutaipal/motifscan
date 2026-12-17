@@ -96,10 +96,11 @@ def motif_db_matrix(name_or_index):
 
 def _select(database):
     db = motif_database()
-    if database == "all":
-        return [i for i in range(len(db))]
+    ndb = _lib.tss_motif_db_count()                  # FIX: "all"/"bestmotif" mean the inlined database, not
+    if database == "all":                            # matrices the user added with register_motifs
+        return [i for i in range(ndb)]
     if database == "bestmotif":
-        return [i for i, (n, _) in enumerate(db) if n not in _NOT_IN_BESTMOTIF]
+        return [i for i, (n, _) in enumerate(db[:ndb]) if n not in _NOT_IN_BESTMOTIF]
     names = set(database)
     sel = [i for i, (n, _) in enumerate(db) if n in names]
     if len(sel) != len(names):
