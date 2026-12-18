@@ -1,5 +1,22 @@
 # Changes
 
+## v1.10.2 (2026-12-18)
+
+### New
+- `autoseed(signal, "markov", markov_order=2)` runs without a background file: an order-`markov_order` Markov
+  chain (1..5, default 2; `generate.markov_fit`, both strands) is fitted on the signal reads and sampled to as
+  many reads as the signal, with its length distribution (`generate.generate_sequences`, background only); the
+  sampled reads are the background. `shuffle_seed` (default 0) sets the sampling. Lower case is read as bases
+  unless soft masking is on. Signal must be a sequence file (regions raise ValueError). Going above order 3
+  risks losing sensitivity: an order-m chain reproduces every (m+1)-mer, so short motif cores (6-mers at order
+  5) are absorbed into the background; orders 4-5 give a warning. The sampler's batch size is reduced with the
+  order so that it holds about 4e7 floats (order 5: 527 MB peak on 3,000 promoter reads). On TSS +-500 bp
+  promoter reads, order 2 gives the same background as `fit_generative_model` + `generate_sequences` with the
+  same seed at the same batch size. Nothing else in `autoseed` changed.
+
+### Changed
+- `generate.markov_fit` accepts orders 0..5 (was 0..3), so `fit_generative_model` does too.
+
 ## v1.10.1 (2026-12-18)
 
 ### New

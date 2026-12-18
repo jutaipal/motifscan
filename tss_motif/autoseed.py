@@ -1355,6 +1355,47 @@ def _autoseed_dinuc_background(call):
         os.remove(path)
 
 
+def _autoseed_markov_background(call):
+    """ADDED: autoseed(background="markov"): an order-`markov_order` Markov chain (generate.markov_fit, both
+    strands) fitted on the signal reads, sampled to as many reads as the signal with its length distribution
+    (generate.generate_sequences, background only), written to a temporary file that is the background; removed
+    afterwards."""
+    import tempfile
+    import warnings
+    from . import get_soft_mask
+    from .generate import read_sequences, encode, markov_fit, generate_sequences
+    if _genomic(**{k: call[k] for k in ("signal_regions", "background_regions", "exclude", "background_exclude",
+                                        "summit")}):
+        raise ValueError('background="markov" needs a sequence file as signal, not regions')
+    m = int(call["markov_order"])
+    if not 1 <= m <= 5:
+        raise ValueError("markov_order must be within 1..5")
+    if m > 3:
+        warnings.warn("markov_order > 3: an order-m chain reproduces all (m+1)-mers, so short motif cores "
+                      "(e.g. 6-mers at order 5) become part of the background and can be lost")
+    seqs = read_sequences(call["signal"])
+    if get_soft_mask():                                    # lower case = N with soft masking, as elsewhere
+        seqs = [s.translate(_SOFT_TO_N) for s in seqs]
+    codes = encode(seqs)
+    pi, T = markov_fit(codes, m)
+    lengths = np.array([len(c) for c in codes])
+    model = {"pi": pi, "T": T, "lengths": lengths, "probs": []}
+    # the sampler holds (length + 1) x chunk x 4^m floats: keep that near 4e7 (~320 MB)
+    chunk = min(2000, max(1, int(4e7 // (4 ** m * (int(lengths.max()) + 1)))))
+    g = generate_sequences(model, len(codes), seed=call["shuffle_seed"], with_motifs=False, chunk=chunk)
+    fd, path = tempfile.mkstemp(suffix=".seq")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            for s in g["sequences"]:
+                fh.write(s + "\n")
+        return autoseed(**dict(call, background=path))
+    finally:
+        os.remove(path)
+
+
+_SOFT_TO_N = str.maketrans("acgtn", "NNNNN")
+
+
 def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold="auto",
              length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, existing=None, background_correction=True,
              conditional="shard", z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
@@ -1368,7 +1409,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
              prominence=True, shoulder=False, fast=False, pfme=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
-             match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0):
+             match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1507,10 +1548,17 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     its own (exact counts, Altschul & Erickson 1985; first and last base kept; reads with non-ACGT bases: plain
     shuffle) and the shuffled reads are the background. Signal must be a sequence file (no regions);
     shuffle_seed sets the shuffle.
+    background="markov" (ADDED): no background file; an order-`markov_order` (1..5, default 2) Markov chain is
+    fitted on the signal reads (both strands) and sampled to as many reads as the signal, with its length
+    distribution; the sampled reads are the background. Signal must be a sequence file (no regions);
+    shuffle_seed sets the sampling. Note: going above order 3 risks losing sensitivity - an order-m chain
+    reproduces every (m+1)-mer, so short motif cores (6-mers at order 5) are absorbed into the background.
     """
     _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
     if isinstance(background, str) and background == "dinucleotide_shuffle":   # ADDED: read-level background
         return _autoseed_dinuc_background(_call)
+    if isinstance(background, str) and background == "markov":                  # ADDED: Markov-chain background
+        return _autoseed_markov_background(_call)
     if seed_sort is None:                        # ADDED: default "excess" (enrichment), "signal" with legacy
         seed_sort = "signal" if legacy else "excess"
     if seed_sort not in ("signal", "excess") or (legacy and seed_sort != "signal"):

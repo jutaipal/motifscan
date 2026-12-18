@@ -73,8 +73,8 @@ def _as_codes(seqs, max_sequences=None):
 def markov_fit(codes, order=2, both_strands=True):
     """order-m Markov chain from encoded sequences (k-mers with non-ACGT bases are not counted).
     Returns (pi over m-mer states, T states x 4); state = last m bases, first base highest."""
-    if not 0 <= int(order) <= 3:
-        raise ValueError("markov order must be within 0..3")
+    if not 0 <= int(order) <= 5:
+        raise ValueError("markov order must be within 0..5")
     m = int(order)
     cnt = np.zeros(4 ** (m + 1))
     for c in codes:

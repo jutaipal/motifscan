@@ -1,0 +1,8 @@
+v1.10.2: "markov" background option to autoseed
+
+autoseed(signal, "markov", markov_order=2) fits an order-1..5 Markov chain on
+the signal reads (generate.markov_fit, both strands) and uses as many sampled
+reads, with the signal's length distribution, as the background. shuffle_seed
+sets the sampling. Orders above 3 warn: an order-m chain reproduces every
+(m+1)-mer, so short motif cores can be absorbed and sensitivity lost.
+generate.markov_fit now accepts orders 0..5 (was 0..3).
