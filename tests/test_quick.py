@@ -101,6 +101,16 @@ def test_autoseed_and_best_match(reads):
     assert "<svg" in a["merged_svg"]
 
 
+def test_autoseed_dinucleotide_shuffle_background(reads):
+    sig, _, _ = reads
+    a = tm.autoseed(sig, "dinucleotide_shuffle", min_k=6, max_k=8, top_n=10, count_threshold=100, threads=2)
+    assert a["motifs"], a["rejected"][:3]
+    bm = a["motifs"][0]["best_match"]
+    assert not bm["no_match"] and bm["score"] > 0.3
+    with pytest.raises(ValueError):
+        tm.autoseed("genome.fa", "dinucleotide_shuffle", signal_regions="peaks.bed")
+
+
 def test_best_motif_finds_itself():
     m = np.asarray(tm.motif_db_matrix("MA0079.5_SP1"), float)
     r = tm.best_motif(m * 100)

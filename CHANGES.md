@@ -1,5 +1,15 @@
 # Changes
 
+## v1.10.1 (2026-12-18)
+
+### New
+- `autoseed(signal, "dinucleotide_shuffle")` runs without a background file: each signal read is
+  dinucleotide-shuffled on its own (exact counts, Altschul & Erickson 1985, the existing
+  `attribution._dinuc_shuffle`; first and last base kept) and the shuffled reads are the background, for de
+  novo discovery when no background set exists. `shuffle_seed` (default 0) sets the shuffle. Reads with
+  non-ACGT bases get a plain shuffle (base counts only); lower case is read as bases unless soft masking is on.
+  Signal must be a sequence file (regions raise ValueError). Nothing else in `autoseed` changed.
+
 ## v1.10.0 (2026-12-17)
 
 ### Fixed

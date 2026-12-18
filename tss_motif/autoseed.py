@@ -1332,6 +1332,29 @@ def write_results(result, prefix):
 
 
 
+def _autoseed_dinuc_background(call):
+    """ADDED: autoseed(background="dinucleotide_shuffle"): the signal reads, each dinucleotide-shuffled on its own
+    (attribution._dinuc_shuffle), written to a temporary file that is the background; removed afterwards."""
+    import random
+    import tempfile
+    from . import get_soft_mask
+    from .generate import read_sequences
+    from .attribution import _dinuc_shuffle
+    if _genomic(**{k: call[k] for k in ("signal_regions", "background_regions", "exclude", "background_exclude",
+                                        "summit")}):
+        raise ValueError('background="dinucleotide_shuffle" needs a sequence file as signal, not regions')
+    rng = random.Random(call["shuffle_seed"])
+    soft = get_soft_mask()
+    fd, path = tempfile.mkstemp(suffix=".seq")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            for s in read_sequences(call["signal"]):
+                fh.write(_dinuc_shuffle(s if soft else s.upper(), rng) + "\n")   # lower case = bases unless soft mask
+        return autoseed(**dict(call, background=path))
+    finally:
+        os.remove(path)
+
+
 def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold="auto",
              length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, existing=None, background_correction=True,
              conditional="shard", z=4.0, prior=20.0, max_iterations=20, svg=True, non_acgt="split",
@@ -1345,7 +1368,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
              prominence=True, shoulder=False, fast=False, pfme=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
-             match_width=True, match_columns=True, column_normalise=True):
+             match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1480,8 +1503,14 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     rows A C G T), wide_counts (with flanks), tf (predict_tf), original_counts / refined_counts (matched sites
     and %), iterations (seed path), svg), rejected (list: original_seed, reason), merged_svg, seeds
     (find_seeds result), extensions (extend_seeds best), summary. legacy=True: as the programs (see module doc).
+    background="dinucleotide_shuffle" (ADDED): no background file; each signal read is dinucleotide-shuffled on
+    its own (exact counts, Altschul & Erickson 1985; first and last base kept; reads with non-ACGT bases: plain
+    shuffle) and the shuffled reads are the background. Signal must be a sequence file (no regions);
+    shuffle_seed sets the shuffle.
     """
     _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
+    if isinstance(background, str) and background == "dinucleotide_shuffle":   # ADDED: read-level background
+        return _autoseed_dinuc_background(_call)
     if seed_sort is None:                        # ADDED: default "excess" (enrichment), "signal" with legacy
         seed_sort = "signal" if legacy else "excess"
     if seed_sort not in ("signal", "excess") or (legacy and seed_sort != "signal"):
