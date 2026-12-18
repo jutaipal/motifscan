@@ -964,3 +964,77 @@ def test_replication_seed_matching_allows_strand_shift_and_one_mismatch():
     assert not same_motif("GTCAnnTGAC", "GTCAnnnTGAC")  # two spacings of a dimer are two motifs
     assert not same_motif("TGAGTCAT", "CCGGAAGT")       # AP-1 is not ETS
     assert not same_motif("GGGGCGGGGC", "TTTTATTTTA")
+
+
+def test_pfme_block_carries_its_uncertainty_and_recovers_the_raw_counts():
+    """.pfme: eight rows plus a stats row, and the raw counts come back from the corrected counts and errors."""
+    import numpy as np
+    from tss_motif.pfme import block, corrected, errors, raw_from
+
+    rng = np.random.default_rng(31)
+    sig = rng.integers(0, 400, size=(4, 6)).astype(float)
+    bkg = rng.integers(0, 900, size=(4, 6)).astype(float)
+    f, lam = 4.0, 0.9894
+    stats = [("format", "pfme1"), ("lambda", lam), ("sizefactor", f), ("tier", None),
+             ("seed", "GTCA nnn TGAC")]
+    text = block("my motif", sig, bkg, f, lam, stats)
+    lines = text.rstrip("\n").split("\n")
+
+    assert len(lines) == 10 and lines[0] == ">my_motif"          # spaces become underscores
+    assert all(" " not in L for L in lines), "a .pfme line must not contain a space"
+    fields = lines[9].split("\t")
+    assert all(L.count("=") == 1 for L in fields), "each stats field carries exactly one ="
+    d = dict(f.split("=") for f in fields)
+    assert d["tier"] == "ND"                                     # not determined, written as ND
+    assert d["seed"] == "GTCA_nnn_TGAC"
+
+    c = np.array([[float(x) for x in L.split("\t")] for L in lines[1:5]])
+    e = np.array([[float(x) for x in L.split("\t")] for L in lines[5:9]])
+    assert np.allclose(c, corrected(sig, bkg, f, lam), atol=1e-4)
+    assert np.allclose(e, errors(sig, bkg, f, lam), rtol=1e-5)
+    assert (c < 0).any(), "negative cells are kept, not clamped"
+
+    fs, lb = raw_from(c, e, f, lam)
+    assert np.allclose(np.round(fs / f), sig) and np.allclose(np.round(lb / lam), bkg)
+
+
+def test_reported_fold_is_an_enrichment_not_the_ratio_of_site_counts(tmp_path):
+    """With signal and background sets of different sizes the two differ by that ratio.
+
+    sites_signal / sites_background is not an enrichment: the two counts have different denominators. The
+    reported fold must be signal sites over the expectation from the background, which is what min_fold
+    filters on. The module's own reads fixture has 5,000 of each, where the two agree, so this builds sets of
+    1,500 and 6,000 instead.
+    """
+    import random
+
+    rnd = random.Random(7)
+    site = "ACCGGAAG"
+    sig = tmp_path / "s.seq"
+    bg = tmp_path / "b.seq"
+    with open(sig, "w") as f:
+        for _ in range(1500):
+            s = "".join(rnd.choice("ACGT") for _ in range(60))
+            if rnd.random() < 0.4:
+                p = rnd.randrange(60 - len(site))
+                s = s[:p] + site + s[p + len(site):]
+            f.write(s + "\n")
+    with open(bg, "w") as f:
+        for _ in range(6000):
+            f.write("".join(rnd.choice("ACGT") for _ in range(60)) + "\n")
+
+    a = tm.autoseed(str(sig), str(bg), min_k=6, max_k=8, top_n=5, threads=2, best_match=False, fast=True)
+    assert a["motifs"], a["rejected"][:3]
+    m = a["motifs"][0]
+    rc = m["refined_counts"]
+    from tss_motif.autoseed import build_motifs, _site_fold
+
+    ratio = rc["signal"] / rc["background"]                  # the old, wrong column
+    built = build_motifs(str(sig), str(bg), [m["refined_seed"]], mismatches=1, threads=2)["motifs"][0]
+    assert m["fold"] is not None
+    assert m["fold"] > 2.0, "a 40 % planted site should be strongly enriched"
+    assert abs(m["fold"] - _site_fold(built)) < 1e-6, "fold must be signal sites over the background's expectation"
+    assert m["fold"] > 2 * ratio, "fold must not be the ratio of raw site counts"
+    # the rate ratio is close but not equal: lambda comes from counted bases, not from the read counts
+    percent = rc["signal_percent"] / rc["background_percent"]
+    assert 0.5 < m["fold"] / percent < 2.0

@@ -1,5 +1,46 @@
 # Changes
 
+## v1.10.0 (2026-12-17)
+
+### Fixed
+- The `fold` column of the autoseed TSV and of the HTML report was `sites_signal / sites_background`, which is
+  not an enrichment: the two counts have different denominators whenever the signal and background sets differ
+  in size, which is the normal case. On a 1500-read signal set against 6000 background reads it read 2.32
+  where the enrichment is 10.44, and on a 5000 against 20000 set 0.75 where it is 3.04 - out by the ratio of
+  the two set sizes, and only correct when they are equal. The package's own `_site_fold`, which `min_fold`
+  filters on, has always been `signal sites / (lambda * background sites / sizefactor)`, so the report
+  disagreed with the filter applied to the same motifs. The reported motif now carries `fold` from that
+  computation and both the TSV and the report use it; `.pfme` writes the same value. `known_motifs` was
+  already correct and is unchanged.
+- Noted for whoever reads the numbers: the rate ratio `signal_percent / background_percent` is close to the
+  reported fold but not equal to it, 9.30 against 10.44 in the case above, because lambda is estimated from
+  counted bases rather than from the read counts.
+
+### New
+- `autoseed(pfme=True)` writes a `.pfme` file beside each `.pfm`: the same matrix carrying its own
+  uncertainty. Ten self-contained lines per motif - a name line, four rows of background-corrected counts with
+  negatives kept, four rows of the standard error of the cell above, and one row of key=value fields. A
+  corrected cell is `c = f*s - lam*b` and its error `e = sqrt(f^2*s + lam^2*b)`, taking the raw signal and
+  background counts as independent Poisson. Writing both, with `f` and `lam` in the stats row, loses nothing:
+  `f*s = (e^2 + lam*c)/(f + lam)` and `lam*b = (e^2 - f*c)/(f + lam)` recover the raw counts exactly, so the
+  format is information-equivalent to carrying four more rows of raw counts. That is why the errors are
+  written with six significant digits rather than three - rounding them breaks the recovery, which is accurate
+  to 5e-3 of an integer as written.
+- Conventions: tabs only and no spaces anywhere, `_` inside any token that would contain one, exactly one `=`
+  per stats field, counts `%.4f` and errors and scale factors `%.6g`. A field that was not computed is `ND`,
+  for not determined rather than not detected, and `ND` never appears in the eight matrix rows, where a cell
+  with no observations is a genuine `0.0000 +/- 0.0000`. Stats fields, in order: `format`, `generator`,
+  `version`, `date`, `seed`, `mismatches`, `lambda`, `sizefactor`, `width`, `signal_reads`,
+  `background_reads`, `sites_signal`, `sites_background`, `signal_percent`, `background_percent`, `fold`,
+  `tier`, `prominence`.
+- Two things the format states rather than hides. Negative cells are kept, since `-12.0000 +/- 5.91271` is a
+  measurement and clamping it at zero throws that away, so those cells differ from the `.pfm` written beside
+  it. And the four cells of a column are treated as independent Poisson while a site contributes to exactly
+  one base per column, so the true within-column correlation is negative and these errors are mildly
+  conservative there - the safe direction for a similarity test. Per-column depth is not stored because it is
+  recoverable and varies hugely within one motif: for a planted spaced dimer the flanks rest on about 950
+  sites, the half sites on about 230 and the gap on 106.
+
 ## v1.9.0 (2026-12-17)
 
 ### New

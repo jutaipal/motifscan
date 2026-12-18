@@ -1303,10 +1303,16 @@ def write_results(result, prefix):
     for m in result.get("motifs", []):
         nm = m["name"] if not m.get("label") else "%s_%s" % (m["label"], m["name"])   # ADDED: label in the name
         w("%s_%s" % (prefix, nm), "".join("\t".join("%.0f" % v for v in row) + "\n" for row in m["counts"]))
+        pf = (result.get("pfme") or {}).get(m["name"])    # ADDED: the same matrix with its uncertainty
+        if pf:
+            w("%s_%s" % (prefix, nm[:-4] + ".pfme" if nm.endswith(".pfm") else nm + ".pfme"), pf)
         bm = m.get("best_match") or {}
         rc = m.get("refined_counts") or {}
         sig, bgc = rc.get("signal", 0), rc.get("background", 0)
-        fold = (sig / bgc) if bgc else float("nan")
+        fold = m.get("fold")                                # FIX: was sig / bgc, which is not an enrichment
+        if fold is None:                                    # the two sets differ in size, so the site counts
+            sp, bp = rc.get("signal_percent"), rc.get("background_percent")   # have different denominators
+            fold = (sp / bp) if (sp is not None and bp) else float("nan")
         lines.append("PWM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\t" % (
                      m.get("label", ""), m.get("family", ""), m.get("variant", ""), nm,
                      m["original_seed"], m["refined_seed"], sig, bgc,
@@ -1337,7 +1343,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
              known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
-             prominence=True, shoulder=False, fast=False,
+             prominence=True, shoulder=False, fast=False, pfme=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
              match_width=True, match_columns=True, column_normalise=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
@@ -1805,6 +1811,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                  "reported_flanks": added,
                  "wide_counts": wide, "tf": predict_tf(counts), "original_counts": seed_counts[seed0],
                  "refined_counts": seed_counts[new], "iterations": path,
+                 "fold": (float(cache[new[:MAX_SEED]][5])        # FIX: signal sites / expected from background,
+                          if new[:MAX_SEED] in cache else None),  # not sites_signal / sites_background
                  "rescued": rescued[1] if rescued else None}
             m["svg"] = svg_logo(counts) if svg else None
             if best_match and not legacy:              # ADDED: best database match (bestmotif)
@@ -1908,4 +1916,10 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     if adm_res is not None:
         out.update(adm_res)
         summary["adm_motifs"] = len(adm_res["adm_motifs"])
+    if pfme and motifs:                                  # ADDED: matrices with their own uncertainty (.pfme)
+        from .pfme import blocks as _pfme_blocks
+        keep = ("signal_regions", "background_regions", "summit", "exclude", "background_exclude", "pad",
+                "non_acgt")
+        out["pfme"] = _pfme_blocks(out, signal, background, mismatches=mismatches, threads=nth,
+                                   **{k: v for k, v in _call.items() if k in keep and v is not None})
     return out

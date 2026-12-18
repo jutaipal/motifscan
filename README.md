@@ -5,7 +5,7 @@
 
 TF motif scanning (inlined HT-/CAP-SELEX + JASPAR PWM database, 1,987 motifs), k-mer counting, de novo motif
 mining (localmax-motif, seedextender, motifsimilarity and autoseed in one library, nothing written to disk) and a
-first generative sequence model. C core, NumPy interface. Version 1.9.0; changes in [CHANGES.md](CHANGES.md).
+first generative sequence model. C core, NumPy interface. Version 1.10.0; changes in [CHANGES.md](CHANGES.md).
 Lab-internal; licensing to be decided. JASPAR profile references are listed in the C source above the motif table.
 
 ## Theoretical basis
@@ -132,6 +132,12 @@ a = tm.autoseed("peaks.fa", "background.fa")
 a["motifs"][0]["tier"]                    # gold: both halves agree, silver: only the whole run, bronze: shoulder
 a = tm.autoseed("peaks.fa", "background.fa", fast=True)        # skip the two half runs, about twice as fast
 #   matrices always come from the whole run; the halves only vote, and need enough peaks to be informative
+
+# .pfme: the same matrix carrying its own uncertainty (counts, per-cell error, one stats row)
+a = tm.autoseed("peaks.fa", "background.fa", pfme=True)
+a["pfme"]                                 # name -> ten-line block; written beside each .pfm by write_results
+#   corrected counts keep negatives; error = sqrt(sizefactor^2*signal + lambda^2*background) per cell
+#   with lambda and sizefactor in the stats row the raw counts are exactly recoverable (tss_motif.pfme.raw_from)
 #   prominence separates planted motifs from chance maxima in simulation, but on real peaks it orders no
 #   better than the pipeline and drops distinct matched motifs, so it is a diagnostic, not a filter
 #   shoulder candidates are weaker motifs on the slope of the strongest, found without their own local maximum

@@ -160,7 +160,10 @@ def html_report(result, title="autoseed", subtitle=None):
             bmm = m.get("best_match") or {}
             rc = m.get("refined_counts") or {}
             sig, bgc = rc.get("signal", 0), rc.get("background", 0)
-            fold = (sig / bgc) if bgc else None
+            fold = m.get("fold")                            # FIX: was sig / bgc, which is not an enrichment
+            if fold is None:
+                sp, bp = rc.get("signal_percent"), rc.get("background_percent")
+                fold = (sp / bp) if (sp is not None and bp) else None
             cls = "variant" if i == 0 else "variant v"
             mt = ("<span class='nomatch'>no match (best %s, %s)</span>" %
                   (_html.escape((bmm.get("best") or "").split("_")[0]), _fmt(bmm.get("score"), 3))) \
