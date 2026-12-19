@@ -1033,7 +1033,8 @@ def test_reported_fold_is_an_enrichment_not_the_ratio_of_site_counts(tmp_path):
         for _ in range(6000):
             f.write("".join(rnd.choice("ACGT") for _ in range(60)) + "\n")
 
-    a = tm.autoseed(str(sig), str(bg), min_k=6, max_k=8, top_n=5, threads=2, best_match=False, fast=True)
+    a = tm.autoseed(str(sig), str(bg), min_k=6, max_k=8, top_n=5, threads=2, best_match=False, fast=True,
+                    suppress_microsatellites=False)   # build_motifs below reads the files unmasked
     assert a["motifs"], a["rejected"][:3]
     m = a["motifs"][0]
     rc = m["refined_counts"]

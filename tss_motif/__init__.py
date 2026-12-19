@@ -10,6 +10,8 @@ import importlib.machinery
 import os
 
 import numpy as np
+
+from ._validate import as_index, as_int, as_number, one_of   # ADDED: argument checks
 from numpy.ctypeslib import ndpointer
 
 __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
@@ -137,7 +139,7 @@ _ERR = {-1: "out of memory", -2: "invalid arguments", -3: "motif index out of ra
         -6: "FASTA record longer than 4,294,967,295 bases", -10: "cannot open FASTA file"}
 
 
-__version__ = "1.10.2"                                 # ADDED: stamped into written .svg files
+__version__ = "1.10.4"                                 # ADDED: stamped into written .svg files
 
 
 def motif_names():
@@ -771,6 +773,7 @@ def find_seeds(signal, background=None, min_k=5, max_k=8, count_threshold=100, l
         raise ValueError("markov_order must be 0, 1 or 2")
     if non_acgt not in ("split", "skip"):
         raise ValueError('non_acgt must be "split" or "skip"')
+    one_of(sort, "sort", ("signal", None))               # FIX: an unknown value left the seeds unsorted
     nconf = (max_k - min_k + 1) * 41
     need = 2 * sum(((1 << (2 * k)) + 1) * 8 * 41 for k in range(min_k, max_k + 1))
     if need > max_memory_gb * 2 ** 30:
@@ -979,6 +982,8 @@ def extend_seeds(signal, background, seeds, max_extension=4, count_threshold=100
         if not have_counts:
             _lib.tss_ext_set_seed_counts(h, ob, os_)
         op, on = _vp(), _sz()
+        if isinstance(conditional, str):                 # FIX: an unknown string silently meant False
+            one_of(conditional, "conditional", ("shard",))
         shard = isinstance(conditional, str) and conditional == "shard"
         _lib.tss_ext_set_shard_lambda(float(shard_lambda))
         _nm = {"uniform": 0, "composition": 1}; _sm = {"none": 0, "top10": 1, "mean": 2}

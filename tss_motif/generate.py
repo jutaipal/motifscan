@@ -79,7 +79,7 @@ def markov_fit(codes, order=2, both_strands=True):
     cnt = np.zeros(4 ** (m + 1))
     for c in codes:
         for s in ((c, 3 - c[::-1]) if both_strands else (c,)):
-            s = np.where(s > 3, 4, s)
+            s = np.where((s > 3) | (s < 0), 4, s)   # FIX: signed codes make 3 - 4 negative, not > 3
             if len(s) < m + 1:
                 continue
             w = np.lib.stride_tricks.sliding_window_view(s, m + 1)
@@ -294,7 +294,7 @@ def _kmer_freq(codes, k):
     cnt = np.zeros(4 ** k)
     for c in codes:
         for s in (c, 3 - c[::-1]):
-            s = np.where(s > 3, 4, s)
+            s = np.where((s > 3) | (s < 0), 4, s)   # FIX: signed codes make 3 - 4 negative, not > 3
             if len(s) < k:
                 continue
             w = np.lib.stride_tricks.sliding_window_view(s, k)

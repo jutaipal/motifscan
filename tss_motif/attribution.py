@@ -139,7 +139,8 @@ def _run(seqs, intervals, coords, genome, kw, mem_path):
             r = bg_reg.setdefault(names[i], ([], []))
             r[0].append(off[i]); r[1].append(off[i] + len(s))
         bg_reg = {k: (np.array(a, np.int64), np.array(b, np.int64)) for k, (a, b) in bg_reg.items()}
-        return autoseed(genome, genome, signal_regions=reg, background_regions=bg_reg, background_exclude=reg, **kw)
+        return autoseed(genome, genome, signal_regions=reg, background_regions=bg_reg, background_exclude=reg,
+                        **kw)
     return autoseed(mem_path, mem_path, signal_regions=reg, background_exclude=reg, **kw)
 
 
@@ -198,6 +199,9 @@ def attribution_motifs(sequences, scores, sign="positive", top_fraction=0.05, wi
     if genome is None:
         kw.setdefault("dinucleotide_correction", False)   # background = same sequences (see GUIDE)
     kw.setdefault("min_fold", 2.0)                        # ADDED: removes composition-level seeds (poly-G etc.)
+    kw.setdefault("suppress_microsatellites", False)      # ADDED: this run counts on regions, where
+    #                                                       masking cannot apply; asking for it would
+    #                                                       only warn. Pass it explicitly to override.
     auto_ct = "count_threshold" not in kw
     buf = None
     mem_name = ("att%d_%d" % (os.getpid(), next(_mem_counter))).encode()
@@ -332,9 +336,9 @@ def _model_effect(model, counts, seqs, n_test, seed, sign=1, fl=5):
     x = np.eye(4, dtype=np.float32)[lut[np.frombuffer("".join(bg).encode(), np.uint8)].reshape(len(bg), length)]
     x = x.transpose(0, 2, 1).copy()                 # n x 4 x L
     st = (length - w - 2 * fl) // 2
-    f_bg = np.asarray(model(x), np.float64).ravel()
+    f_bg = _model_output(model, x)
     x[:, :, st + fl:st + fl + w] = np.eye(4, dtype=np.float32)[cons].T[None]
-    f_pl = np.asarray(model(x), np.float64).ravel()
+    f_pl = _model_output(model, x)
     eff = f_pl - f_bg
     d = np.zeros((4, w + 2 * fl))
     for j in range(w + 2 * fl):
@@ -342,7 +346,7 @@ def _model_effect(model, counts, seqs, n_test, seed, sign=1, fl=5):
             y = x.copy()
             y[:, :, st + j] = 0.0
             y[:, b, st + j] = 1.0
-            d[b, j] = np.mean(np.asarray(model(y), np.float64).ravel())
+            d[b, j] = float(np.mean(_model_output(model, y)))
     d = d * sign                                    # ADDED: negative pass: lower output = preferred base
     pwm = np.exp(d - d.max(axis=0))
     pwm /= pwm.sum(axis=0)
@@ -353,6 +357,19 @@ def _model_effect(model, counts, seqs, n_test, seed, sign=1, fl=5):
 def _ic(f):
     f = np.clip(f, 1e-12, 1.0)
     return 2.0 + (f * np.log2(f)).sum(axis=0)
+
+
+def _model_output(model, x):
+    """ADDED: the model's output for a batch, as one finite scalar per sequence. A model with several heads
+    used to be flattened and averaged silently, which mixed its outputs into one effect size."""
+    out = np.asarray(model(x), np.float64)
+    if out.shape not in ((len(x),), (len(x), 1)):       # checked before any reshape, so (n, 3) cannot pass
+        raise ValueError("model must return one value per sequence: expected shape (%d,) or (%d, 1), got %s"
+                         % (len(x), len(x), (tuple(out.shape),)))
+    v = out.reshape(len(x))
+    if not np.isfinite(v).all():
+        raise ValueError("model returned non-finite values")
+    return v
 
 
 def _compare_model(m, similarity_cutoff, fl=5):

@@ -370,6 +370,8 @@ def predict_tf(counts):
 
 def svg_logo(counts, title="Sequence Logo"):
     """SVG sequence logo of a count matrix (autoseed's svg_logo; returns the SVG text)."""
+    from ._validate import check_counts
+    counts = check_counts(counts, "counts", allow_negative=True)   # ADDED: shape and finiteness before use
     import math
     n_fraction = _normalize_pfm_to_pwm(np.asarray(counts, dtype=float))
     nucleotide_char = ['A', 'C', 'G', 'T']
@@ -853,10 +855,7 @@ def _column_consistent_match(counts, top, margin=0.98, z=4.0, shift=0.25, normal
     for name, score in top:
         if float(score) < floor:
             break
-        try:
-            d = column_difference(counts, motif_db_matrix(name), z=z, shift=shift, normalise=normalise)
-        except Exception:
-            continue
+        d = column_difference(counts, motif_db_matrix(name), z=z, shift=shift, normalise=normalise)
         if d is None or d.get("too_little_overlap"):
             continue
         key = (int(d["columns"]), -float(score))
@@ -880,10 +879,7 @@ def _width_consistent_match(counts, top, margin=0.9):
     for name, score in top:
         if float(score) < floor:
             break
-        try:
-            dn, _d = _ic_blocks(motif_db_matrix(name))
-        except Exception:
-            continue
+        dn, _d = _ic_blocks(motif_db_matrix(name))
         if dn <= qn:
             return name, float(score)
     return None
@@ -1324,8 +1320,9 @@ def write_results(result, prefix):
     for m in result.get("adm_motifs", []):
         path = "%s_%s" % (prefix, m["name"])
         write_adm(path, m["adm"]); files.append(path)
-        lines.append("ADM\t%s\t%s\t%s\t\t\t%s\t%s" % (m["name"], m["original_seed"], m["refined_seed"],
-                     m["adm_better"], m["adm_note"]))
+        lines.append("ADM\t\t\t\t%s\t%s\t%s\t\t\t\t\t\t\t%s\t%s"      # 15 fields, as the header
+                     % (m["name"], m["original_seed"], m["refined_seed"],
+                        m["adm_better"], m["adm_note"]))
     w(prefix + "_summary.tsv", "\n".join(lines) + "\n")
     return files
 
@@ -1510,11 +1507,13 @@ def _autoseed_suppress_microsatellites(call):
     then the run proceeds on the masked reads. This happens before any background is derived from the signal,
     so a Markov chain is fitted to masked composition."""
     import tempfile
+    import warnings
     from . import get_soft_mask
     from .generate import read_sequences
     if _genomic(**{k: call[k] for k in ("signal_regions", "background_regions", "exclude", "background_exclude",
                                         "summit")}):
-        raise ValueError("suppress_microsatellites needs a sequence file as signal, not regions")
+        warnings.warn("suppress_microsatellites needs reads, not regions: masking skipped for this run")
+        return autoseed(**dict(call, suppress_microsatellites=False))   # a region run is not broken by the default
     periods = call["suppress_microsatellites"]
     if periods is True:
         periods = (1, 2, 3, 4)
@@ -1526,7 +1525,8 @@ def _autoseed_suppress_microsatellites(call):
         raise ValueError("min_repeat_length must be at least 1 (redundant bases beyond the first copy)")
     soft = get_soft_mask()
     bg = call["background"]
-    bg_is_file = isinstance(bg, str) and bg not in ("markov", "markov_ladder", "dinucleotide_shuffle")
+    bg_is_file = (isinstance(bg, (str, os.PathLike))                 # Path as well as str: masking both
+                  and str(bg) not in ("markov", "markov_ladder", "dinucleotide_shuffle"))
     tmp = []
     try:
         new = {}
@@ -1616,12 +1616,56 @@ def _autoseed_markov_ladder(call):
     out["motifs"] = kept
     out["rejected"] = rejected
     out["ladder"] = {o: len(runs[o]["motifs"]) for o in orders}
-    out["summary"] = dict(base.get("summary", {}),
-                          background={"markov_ladder": list(orders),
-                                      "motifs_per_order": {o: len(runs[o]["motifs"]) for o in orders},
-                                      "kept": len(kept), "clusters": len(clusters)})
+    # FIX: everything derived from the motif list must describe the kept motifs, not the lowest run's
+    keep_names = {m["name"] for m in kept}
+    if base.get("pfme") is not None:
+        out["pfme"] = {n: v for n, v in base["pfme"].items() if n in keep_names}
+    if call["svg"]:
+        out["merged_svg"] = merged_svg(kept) if kept else None
+    summary = dict(base.get("summary", {}))
+    summary["motifs"] = len(kept)
+    summary["rejected"] = len(rejected)
+    if "families" in summary:
+        summary["families"] = len({m.get("family") for m in kept if m.get("family")})
+    summary["background"] = {"markov_ladder": list(orders),
+                             "motifs_per_order": {o: len(runs[o]["motifs"]) for o in orders},
+                             "kept": len(kept), "clusters": len(clusters)}
+    out["summary"] = summary
     return out
 
+
+
+# ADDED: argument checks at the autoseed boundary (see _validate.py). Called once per call, before any work.
+_BOOL_ARGS = ("background_correction", "svg", "legacy", "verbose", "adm", "adm_one_per_read", "rescue_jumps",
+              "fast", "pfme", "match_columns", "column_normalise", "orient")   # match_width: see below
+_INT_ARGS = ("min_k", "max_k", "top_n", "max_extension", "mismatches", "max_iterations", "pad", "adm_sims",
+             "adm_outside", "known_top", "similarity_gapped", "column_cols", "shuffle_seed", "markov_order",
+             "min_repeat_length")
+_NUMBER_ARGS = ("length_cutoff", "similarity_cutoff", "z", "prior", "refine_g", "motif_z",
+                "min_similarity", "local_prior", "adm_alpha", "known_frac",
+                "column_z", "column_shift", "report_ic")
+_OPTIONAL_NUMBER_ARGS = ("min_fold", "similarity_prefilter")      # None switches these off
+
+
+def _validate_autoseed_args(call):
+    """ADDED: refuse arguments that used to change the result instead of raising - "False" read as true,
+    True read as 1, 2.5 truncated to 2, NaN compared false against every threshold, and an unknown option
+    string selecting the other branch. Options that are not plain values (prominence="sort", shoulder=3,
+    known=[...], best_match={...}, count_threshold="auto") keep their own checks further down."""
+    from ._validate import as_bool, as_int, as_number, one_of
+    for k in _BOOL_ARGS:
+        as_bool(call[k], k)
+    for k in _INT_ARGS:
+        as_int(call[k], k)
+    as_int(call["threads"], "threads", allow=(None,))
+    for k in _NUMBER_ARGS:
+        as_number(call[k], k)
+    for k in _OPTIONAL_NUMBER_ARGS:
+        as_number(call[k], k, allow=(None,))
+    if not isinstance(call["match_width"], (bool, np.bool_)):      # True, False, or a numeric width floor
+        as_number(call["match_width"], "match_width")
+    one_of(call["report_width"], "report_width", ("ic", "seed"))      # only "ic" was ever tested for
+    one_of(call["non_acgt"], "non_acgt", ("split", "skip"))
 
 
 def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold="auto",
@@ -1795,8 +1839,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     anything else, default (1, 2, 3, 4); False turns it off. A tract is masked when its redundant
     length (bases beyond the first copy) reaches `min_repeat_length` (default 6), which is the same
     amount of repeated sequence at every period. Long tracts inflate their own k-mer counts and no
-    Markov order removes them, because a chain cannot reproduce long runs. Signal must be a sequence
-    file (no regions); a sequence-file background is masked too.
+    Markov order removes them, because a chain cannot reproduce long runs. A sequence-file background is
+    masked too. Masking needs reads: with signal_regions the run warns and goes on unmasked.
     orient (ADDED, default True; not with legacy=True): at the very end (after prominence, shoulders, the half
     runs and families, which can depend on the strand of a seed), every motif is put in the canonical (Jolma)
     orientation of spacek40's Seed_from_count_PWM: reverse-complemented when the best-matching characteristic
@@ -1807,6 +1851,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     False = the motifs as found, as before.
     """
     _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
+    _validate_autoseed_args(_call)  # ADDED: refuse wrong argument types before any work is done
     if suppress_microsatellites:            # ADDED: mask tandem tracts before any background is derived
         return _autoseed_suppress_microsatellites(_call)
     if isinstance(background, str) and background == "markov_ladder":           # ADDED: one run per order
@@ -2156,7 +2201,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                                                           "alpha", "kmer", "gapped")}
                 if match_width and bm.get("top"):        # ADDED: report an entry whose width fits the query
                     pick = _width_consistent_match(counts, bm["top"],
-                                                   0.9 if match_width is True else float(match_width))
+                                                   0.9 if isinstance(match_width, (bool, np.bool_))
+                                                   else float(match_width))
                     if pick and pick[0] != bm["best"]:
                         m["best_match"]["best_any"] = bm["best"]
                         m["best_match"]["score_any"] = bm["score"]

@@ -19,6 +19,8 @@ import ctypes
 
 import numpy as np
 
+from ._validate import one_of   # ADDED: argument checks
+
 from . import _lib
 
 ACGT = "ACGT"
@@ -202,6 +204,7 @@ def motif_prominence(signal, background, seeds, k=8, max_gap=12, threads=None, n
     Returns a dict from seed to prominence, with None for seeds whose informative width is not k, and zero
     for seeds that sit on the flank of a higher peak rather than being maxima of their own.
     """
+    one_of(non_acgt, "non_acgt", ("split", "skip"))   # FIX: was passed on unchecked
     from . import count_kmers
 
     layers, index, adj = _layers(seeds, k, max_gap)

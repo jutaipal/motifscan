@@ -87,8 +87,12 @@ def motif_database():
 
 def motif_db_matrix(name_or_index):
     """count matrix (4 x width, rows A C G T) of a database motif"""
+    from ._validate import as_index
     db = motif_database()
-    i = name_or_index if isinstance(name_or_index, int) else [n for n, _ in db].index(name_or_index)
+    if isinstance(name_or_index, str):                      # FIX: a name stays a name
+        i = [n for n, _ in db].index(name_or_index)
+    else:                                                   # FIX: -1 used to return an all-zero matrix and a
+        i = as_index(name_or_index, "index", len(db))       # NumPy int was looked up as a name
     out = np.zeros(4 * db[i][1])
     _lib.tss_motif_db_matrix(i, out)
     return out.reshape(4, db[i][1])
@@ -132,6 +136,8 @@ def best_motif(counts, kmer=None, gapped=8, adjust=False, database="all", top=5,
     align       align the query to the best motif (bestmotif Align_pwm) and draw the alignment SVG
     Returns dict: best, score, alpha / adjusted (with adjust), top [(name, score)], contamination, alignment
     (strand, offset, position_score), svg."""
+    from ._validate import check_counts
+    counts = check_counts(counts, "counts", allow_negative=True)   # ADDED: shape and finiteness before use
     q = np.array(counts, dtype=float)
     if q.ndim != 2 or q.shape[0] != 4 or not 1 <= q.shape[1] <= 128:
         raise ValueError("counts must be 4 x width (1..128)")
