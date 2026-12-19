@@ -1395,6 +1395,234 @@ def _autoseed_markov_background(call):
 
 _SOFT_TO_N = str.maketrans("acgtn", "NNNNN")
 
+# ADDED: orientation of the final motifs (orient=True)
+_RC_IUPAC = str.maketrans("ACGTRYSWKMBDHVNn", "TGCAYRSWMKVHDBNn")
+_RC_PAIR = np.array([4 * (3 - (p % 4)) + (3 - p // 4) for p in range(16)])   # pair xy -> comp(y) comp(x)
+
+
+def _flip_wanted(counts, bm=None):
+    """canonical (Jolma) orientation, as spacek40's Seed_from_count_PWM: the best-matching characteristic TF-class
+    6-mer (predict_tf) on the bottom strand -> True; palindromic (both) -> the strand of the alignment to the best
+    database match (best_motif), if there is one; top -> False. A near-palindromic matrix whose best 6-mer is on the
+    bottom strand of both the matrix and its reverse complement counts as palindromic (else orienting twice would
+    flip it back)."""
+    st = predict_tf(counts)["strand"]
+    if st == "bottom" and predict_tf(np.asarray(counts)[::-1, ::-1])["strand"] == "bottom":
+        st = "both"
+    if st == "bottom":
+        return True
+    if st == "both" and bm and (bm.get("alignment") or {}).get("strand") == "-":
+        return True
+    return False
+
+
+def _flip_pair_counts(x):
+    """adjacent-dinucleotide counts (pairs x 16) of the reverse complement: pairs reversed, xy -> comp(y) comp(x)"""
+    x = np.asarray(x)
+    return x[::-1][:, _RC_PAIR].copy()
+
+
+def _orient_motifs(motifs, adm_res, best_match, nth, svg):
+    """reverse-complements the motifs _flip_wanted picks: matrices, seed, reported flanks, TF arrow, logo and the
+    alignment to the best database match (best_motif again on the flipped matrix; the match itself does not
+    depend on the strand). ADM motifs: the column counts decide (no database match); the dinucleotide counts
+    are flipped and the ADMs recomputed (P(next | previous) has a direction)."""
+    from .bestmatch import best_motif
+    for m in motifs:
+        flip = _flip_wanted(m["counts"], m.get("best_match"))
+        m["orientation_flipped"] = flip
+        if not flip:
+            continue
+        m["counts"] = np.asarray(m["counts"])[::-1, ::-1].copy()
+        m["wide_counts"] = np.asarray(m["wide_counts"])[::-1, ::-1].copy()
+        m["refined_seed"] = m["refined_seed"].translate(_RC_IUPAC)[::-1]
+        lf, rf = m.get("reported_flanks") or (0, 0)
+        m["reported_flanks"] = (-rf, -lf)                   # stored as (-left, right): left and right swap
+        m["tf"] = predict_tf(m["counts"])
+        if m.get("svg") is not None:
+            m["svg"] = svg_logo(m["counts"])
+        if m.get("best_match") is not None:
+            opts = dict(gapped=8) if best_match is True else dict(best_match)
+            bm = best_motif(m["counts"], threads=nth, name=m["name"], **opts)
+            m["best_match"]["alignment"] = bm.get("alignment")
+            m["alignment_svg"] = bm.get("svg")
+    if adm_res is None:
+        return
+    for m in adm_res["adm_motifs"]:
+        flip = _flip_wanted(m["column_counts"])
+        m["orientation_flipped"] = flip
+        if not flip:
+            continue
+        c = dict(m["adm_counts"])                           # a copy: the original is shared with a cache
+        for k in ("signal", "background", "signal_wide", "background_wide"):
+            c[k] = _flip_pair_counts(c[k])
+        m["adm_counts"] = c
+        m["adm"] = adm_from_counts(c["signal"], c["background"], lambda_=c["lambda"])
+        m["adm_wide"] = adm_from_counts(c["signal_wide"], c["background_wide"], lambda_=c["lambda"])
+        m["column_counts"] = np.asarray(m["column_counts"])[::-1, ::-1].copy()
+        m["refined_seed"] = m["refined_seed"].translate(_RC_IUPAC)[::-1]
+    if svg and adm_res.get("adm_svg") is not None:
+        adm_res["adm_svg"] = adm_svg(adm_res["adm_motifs"])
+
+
+
+def _tandem_tracts(s, periods):
+    """ADDED: maximal tandem tracts in one read, as (start, end, period), for each period in `periods`.
+    A tract is a stretch where the `period`-base unit at its start repeats without a mismatch."""
+    out = []
+    n = len(s)
+    for p in periods:
+        p = int(p)
+        if p < 1 or p > n:
+            continue
+        i = 0
+        while i + p <= n:
+            j = i
+            while j + p < n and s[j:j + p] == s[j + p:j + 2 * p]:
+                j += p
+            if j > i:
+                out.append((i, j + p, p))
+                i = j + p
+            else:
+                i += 1
+    return out
+
+
+def _mask_microsatellites(s, periods, min_repeat_length):
+    """ADDED: the tandem tracts of `s` whose redundant length (the bases beyond the first copy,
+    end - start - period) reaches min_repeat_length, replaced by N. One copy of the unit is always free, so
+    the threshold means the same amount of repeated sequence at every period: a (GT)n tract and a poly-A run
+    are cut at the same number of redundant bases. A long tract inflates the count of its own k-mers by
+    roughly its length, which no Markov background of any order removes, because a chain cannot reproduce
+    long runs."""
+    tr = [(a, b) for a, b, p in _tandem_tracts(s, periods) if (b - a) - p >= min_repeat_length]
+    if not tr:
+        return s
+    out = list(s)
+    for a, b in tr:
+        out[a:b] = "N" * (b - a)
+    return "".join(out)
+
+
+def _autoseed_suppress_microsatellites(call):
+    """ADDED: autoseed(suppress_microsatellites=periods): tandem tracts masked as N in the signal reads (and
+    in the background reads when the background is a sequence file, so both sides lose the same sequence),
+    then the run proceeds on the masked reads. This happens before any background is derived from the signal,
+    so a Markov chain is fitted to masked composition."""
+    import tempfile
+    from . import get_soft_mask
+    from .generate import read_sequences
+    if _genomic(**{k: call[k] for k in ("signal_regions", "background_regions", "exclude", "background_exclude",
+                                        "summit")}):
+        raise ValueError("suppress_microsatellites needs a sequence file as signal, not regions")
+    periods = call["suppress_microsatellites"]
+    if periods is True:
+        periods = (1, 2, 3, 4)
+    periods = tuple(sorted({int(p) for p in periods}))
+    if not periods or min(periods) < 1:
+        raise ValueError("suppress_microsatellites must be False or periods >= 1, e.g. (1, 2, 3, 4)")
+    minrep = int(call["min_repeat_length"])
+    if minrep < 1:
+        raise ValueError("min_repeat_length must be at least 1 (redundant bases beyond the first copy)")
+    soft = get_soft_mask()
+    bg = call["background"]
+    bg_is_file = isinstance(bg, str) and bg not in ("markov", "markov_ladder", "dinucleotide_shuffle")
+    tmp = []
+    try:
+        new = {}
+        for key, src in (("signal", call["signal"]), ("background", bg if bg_is_file else None)):
+            if src is None:
+                continue
+            fd, path = tempfile.mkstemp(suffix=".seq")
+            tmp.append(path)
+            with os.fdopen(fd, "w") as fh:
+                for s in read_sequences(src):
+                    fh.write(_mask_microsatellites(s if soft else s.upper(), periods, minrep) + "\n")
+            new[key] = path
+        return autoseed(**dict(call, suppress_microsatellites=False, **new))
+    finally:
+        for path in tmp:
+            os.remove(path)
+
+
+def _core_run(counts, bits=0.5):
+    """ADDED: the longest run of adjacent informative columns of a matrix (information content >= bits).
+    This, not the total number of informative columns, is what an order-m Markov background can absorb: a
+    chain reproduces every (m+1)-mer, so it reproduces one contiguous stretch of that length, but never the
+    pairing of two stretches at a fixed spacing. CGCGnCGCG constrains 8 bases in two runs of 4, so order 4
+    cannot explain it, while an ungapped 5-mer core is gone by order 4."""
+    m = np.asarray(counts, float)
+    s = np.maximum(m.sum(0), 1e-12)
+    f = m / s
+    ic = 2.0 + (f * np.log2(np.maximum(f, 1e-12))).sum(0)
+    best = run = 0
+    for on in ic >= bits:
+        run = run + 1 if on else 0
+        best = max(best, run)
+    return int(best)
+
+
+def _autoseed_markov_ladder(call):
+    """ADDED: autoseed(background="markov_ladder"): one run per order in `markov_orders` against a Markov
+    background of that order (background="markov"), then one merged result.
+
+    An order-m chain reproduces every (m+1)-mer, so a motif that specifies w bases carries information beyond
+    the background only while w > m + 1: its highest testable order is w - 2. Each motif of the most sensitive
+    run is therefore kept when it is still found at order min(w - 2, max(markov_orders)), and never judged at
+    an order that would have absorbed it. Motifs are clustered by autoseed's own similarity rule first, so a
+    cluster is tested once rather than once per near-duplicate variant.
+
+    Motifs carry ladder_order (the highest order the motif was found at) and tested_order; rejected entries
+    carry reason "not enriched at order <m>". summary["background"] records the ladder."""
+    orders = tuple(sorted({int(o) for o in call["markov_orders"]}))
+    if not orders or min(orders) < 1 or max(orders) > 5:
+        raise ValueError("markov_orders must be orders within 1..5, e.g. (2, 3, 4)")
+    runs = {}
+    for o in orders:
+        runs[o] = autoseed(**dict(call, background="markov", markov_order=o))
+    base = runs[orders[0]]                                  # the lowest order finds the most
+    cut = call["similarity_cutoff"]
+    gapped = call["similarity_gapped"]
+
+    def same(a, b):
+        return similarity_as_autoseed(motif_similarity(a, b, gapped=gapped,
+                                                       only_gapped=True)["gapped"]) > cut
+
+    clusters = []                                           # dedup before testing: [[motif, ...], ...]
+    for m in base["motifs"]:
+        for c in clusters:
+            if same(c[0]["counts"], m["counts"]):
+                c.append(m)
+                break
+        else:
+            clusters.append([m])
+    kept, rejected = [], list(base.get("rejected", []))
+    for c in clusters:
+        w = max(_core_run(m["counts"]) for m in c)       # longest informative run in the cluster
+        test = min(max(w - 2, orders[0]), orders[-1])       # never judge a motif past what its width allows
+        test = max(o for o in orders if o <= test)
+        found = [o for o in orders if any(any(same(m["counts"], x["counts"]) for x in runs[o]["motifs"])
+                                          for m in c)]
+        for m in c:
+            m["ladder_order"] = max(found) if found else None
+            m["tested_order"] = test
+        if test in found:
+            kept.extend(c)
+        else:
+            for m in c:
+                rejected.append({"original_seed": m["refined_seed"],
+                                 "reason": "not enriched at order %d" % test})
+    out = dict(base)
+    out["motifs"] = kept
+    out["rejected"] = rejected
+    out["ladder"] = {o: len(runs[o]["motifs"]) for o in orders}
+    out["summary"] = dict(base.get("summary", {}),
+                          background={"markov_ladder": list(orders),
+                                      "motifs_per_order": {o: len(runs[o]["motifs"]) for o in orders},
+                                      "kept": len(kept), "clusters": len(clusters)})
+    return out
+
+
 
 def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, count_threshold="auto",
              length_cutoff=0.35, mismatches=1, similarity_cutoff=0.20, existing=None, background_correction=True,
@@ -1409,7 +1637,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
              prominence=True, shoulder=False, fast=False, pfme=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
-             match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2):
+             match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2,
+             markov_orders=(2, 3, 4), suppress_microsatellites=(1, 2, 3, 4), min_repeat_length=6,
+             orient=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1553,8 +1783,34 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     distribution; the sampled reads are the background. Signal must be a sequence file (no regions);
     shuffle_seed sets the sampling. Note: going above order 3 risks losing sensitivity - an order-m chain
     reproduces every (m+1)-mer, so short motif cores (6-mers at order 5) are absorbed into the background.
+    background="markov_ladder" (ADDED): no background file; one run per order in `markov_orders`
+    (default (2, 3, 4)) against a Markov background of that order, merged into one result. Motifs are
+    clustered by the similarity rule first, then a cluster is kept when it is still found at order
+    min(w - 2, max(markov_orders)), where w is its longest run of informative columns: an order-m chain
+    reproduces every (m+1)-mer, so a motif is only testable while w > m + 1. This keeps short cores a
+    high order
+    would absorb (GC boxes) and drops wide motifs that a higher order explains. Motifs carry
+    ladder_order and tested_order; the result carries ladder (motifs found per order).
+    suppress_microsatellites (ADDED): periods of tandem repeat to mask as N in the reads before
+    anything else, default (1, 2, 3, 4); False turns it off. A tract is masked when its redundant
+    length (bases beyond the first copy) reaches `min_repeat_length` (default 6), which is the same
+    amount of repeated sequence at every period. Long tracts inflate their own k-mer counts and no
+    Markov order removes them, because a chain cannot reproduce long runs. Signal must be a sequence
+    file (no regions); a sequence-file background is masked too.
+    orient (ADDED, default True; not with legacy=True): at the very end (after prominence, shoulders, the half
+    runs and families, which can depend on the strand of a seed), every motif is put in the canonical (Jolma)
+    orientation of spacek40's Seed_from_count_PWM: reverse-complemented when the best-matching characteristic
+    TF-class 6-mer (predict_tf) lies on its bottom strand; when that 6-mer is palindromic, when the alignment
+    to the best database match is on the minus strand. Counts, wide counts, refined seed, reported flanks, TF
+    arrow, logo and the alignment are flipped together; original_seed and the name keep the seed as found.
+    ADM motifs follow their column counts (no database fallback). motif["orientation_flipped"] says which.
+    False = the motifs as found, as before.
     """
     _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
+    if suppress_microsatellites:            # ADDED: mask tandem tracts before any background is derived
+        return _autoseed_suppress_microsatellites(_call)
+    if isinstance(background, str) and background == "markov_ladder":           # ADDED: one run per order
+        return _autoseed_markov_ladder(_call)
     if isinstance(background, str) and background == "dinucleotide_shuffle":   # ADDED: read-level background
         return _autoseed_dinuc_background(_call)
     if isinstance(background, str) and background == "markov":                  # ADDED: Markov-chain background
@@ -1983,6 +2239,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         summary["families"] = nfam
         log("Families: %d for %d motifs (%s)" % (nfam, len(motifs),
             ", ".join("%s %s" % (m["label"], m["refined_seed"]) for m in motifs[:6]) + (" ..." if len(motifs) > 6 else "")))
+    if orient and not legacy:                            # ADDED: canonical (Jolma) orientation, at the very end
+        _orient_motifs(motifs, adm_res, best_match, nth, svg)
     out = {"shoulders": shoulder_hits, "motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
            "seeds": seeds, "extensions": b, "summary": summary}
     if mode == "both":                                   # ADDED: the same sequences, scanned for known motifs
