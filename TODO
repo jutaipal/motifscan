@@ -1,0 +1,13 @@
+TODO
+
+- Testing recovery of planted synthetic maxima and shoulders
+- Testing background model using synthetic backgrounds
+- Establish scaling laws. How many reads are needed to identify features and decrease error beyond 10% and 1%
+- Palindrome symmetry detector
+	+ Is the seed symmetric or oriented, close calls
+	+ Use synthetic directed and palindromic seeds to assess recovery
+- Stringency
+  + Correct exponential bias by comparing multiple SELEX rounds or from bound and unbound (fiber-SELEX)
+  + Estimate TF activity in cells from stringency of identified motif
+
+  larger change: expand vocalbulary to mC and mA & allow PacBio input files (different repo?)
