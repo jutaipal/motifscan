@@ -3,9 +3,107 @@ TODO
 - Testing recovery of planted synthetic maxima and shoulders
 - Testing background model using synthetic backgrounds
 - Establish scaling laws. How many reads are needed to identify features and decrease error beyond 10% and 1%
+- Shoulder detector conditions on one dominant motif at a time
+	+ A candidate on two slopes is tested against an expectation that omits the second source, so part of
+	  its count is unexplained and it reads as enriched
+	+ Fix is additive, not subtractive: expected = lambda*background(x) + sum_j e(S_j) * r(x | S_j) over
+	  every dominant whose neighbourhood covers x; reduces to the present formula when only one is near
+	+ Exposure measured on K562-specific 2k, share of candidate cells also within 2 substitutions of
+	  another dominant: 0/756 at depth 3 (the default), 12/1260 at depth 5, 324/2520 at depth 10
+	+ Same dataset holds the textbook pairs: TGTGGTCA and TGTGGTTT are 2 apart, GTCATGTG and GTCACATG are
+	  2 apart, so past depth ~7 each is the other's candidate and they contaminate each other
+	+ Not urgent at depth 3, where the top motifs are 5-6 substitutions apart and the shells are disjoint
+	+ While there: the rule only covers the 2-substitution shell of ungapped k-mers. The multiplicative
+	  form extends to d substitutions as the product of d single-substitution ratios, and to gapped k-mers
+	+ Sequence-level variance instead of the Poisson approximation, which assumes sites fall independently
+	  of each other across sequences
+
 - Palindrome symmetry detector
 	+ Is the seed symmetric or oriented, close calls
 	+ Use synthetic directed and palindromic seeds to assess recovery
+- Database coverage is audited by gene name, which is not the same as specificity
+	+ After representative-set clustering a cluster keeps one matrix and that gene becomes the only label,
+	  so a paralog is unreachable by its own name even though its specificity is in the library
+	+ Of 11 TFs flagged as missing in the SureQuant audit, 10 are covered by a family member: GLI1 by
+	  GLI2 (nGACCACCCACGnnG), CEBPB by CEBPD (nTTnCGCAAn), MAX by MNT and SREBF1 (nnCACGTGnn), BHLHE40 by
+	  the same, IRF1 by IRF2/IRF3, EN1 by EN2 (nnnAATTAnn), E2F5 by E2F1/E2F2 (nnTGGCGCCAAA), NFE2L1 by
+	  BACH1 (ATGACTCAT), TFAP2D by TFAP2B/C (nGCCCnnnGGCn), ZBTB18 by MYOD1 (nAACAGCTGnnn)
+	+ ZNF91 is the only one not covered: 63 ZNF models are in the library but KRAB-ZNF specificities are
+	  individual, so family presence proves nothing. Needs a reference motif to settle
+	+ Ship the source-matrix to representative map (3,933 -> 1,510), e.g. tm.motif_clusters(), so a gene
+	  that had a matrix resolves to the cluster holding it, flagged "represented by X"
+	+ data/motif_classes.tsv is not that map: it covers only the 1,987 models that made it into the
+	  library, 1,796 classes of which 152 have more than one member. Anything dropped before the library
+	  was built is unrecorded
+
+- SOX2 has no double-stranded model
+	+ Its seven models are four ssDNA-binding HT-SELEX, two CAP-SELEX composites (MEIS1, POU2F1) and a
+	  7 bp JASPAR entry. No monomeric or dimeric dsDNA HT-SELEX model
+	+ The SOX monomer core itself is present, 9 monomeric models under SOX3, SOX4, SOX6, SOX9, SOX14,
+	  SOX17, SOX18, so a SOX2 site is found but reported under another gene
+	+ Decide whether to add a SOX2 dsDNA model or to document that SOX2 is covered by the SOX monomers
+
+- The "ssDNA binding" type is undocumented
+	+ 51 models carry it, copied verbatim from Table S1; GUIDE.md never mentions it (0 occurrences)
+	+ 44 are SOX/SRY, 2 other HMG-box (TCF7L1, BBX), 5 RNA-binding (CPSF4, LIN28B, CPEB1, YBX1, MBNL2)
+	+ 26 of the 44 carry an inverted repeat with arms of 5 nt or more. In single-stranded DNA that folds
+	  into a hairpin; in double-stranded DNA the same sequence is a palindromic dimer site
+	+ Say in the GUIDE which it means and whether these models are for double-stranded assays
+
+- Seed length and ranking on random-library (ATI/SELEX) data
+	+ Defaults min_k=5, max_k=8, top_n=100, seed_sort="excess". On a 20M-read 40N ATI run, E-box, CEBP
+	  (ATTGCGCAAT) and NRF1 (GCGCATGCGC) never became seeds at k=5-8, and about 30 of 87 seeds were
+	  non-enriched GC-spaced palindromes
+	+ At k=8-10 the same data put E-box 46th and CEBP 43rd of 1,008 local maxima, inside top_n
+	+ State a recommended k range for random-library data in the GUIDE
+	+ Offer a way to collapse spacing variants of one seed before top_n applies, or rank by a
+	  composition-matched enrichment, so one AT-rich family cannot fill the slots
+
+- Documentation counts are stale in GUIDE.md
+	+ README and docs/motif_database.tsv are fixed (1,987 models, version 1.10.4, column 8 is motif_class)
+	+ GUIDE.md still says 1,260 in seven places: lines 4, 60, 104, 431, 823, 917, 930, including both
+	  timing tables, so the benchmark figures are labelled against the old library
+	+ bestmatch.py line 3 still reads "1,959 HT-/CAP-SELEX and JASPAR", which reads as the total
+	  (correct only with the 28 utility profiles excluded)
+	+ 70 rows of motif_database.tsv have an empty experiment field
+	+ Emit the metadata table from the build step that writes INLINED_MOTIFS and ship it as
+	  tm.motif_metadata(), so the two cannot drift. Consider renaming motif_class to cluster_representative
+
+- The clustering that chose the representatives cannot be re-run
+	+ docs/generate_motif_table.py still reads /tmp/repset_human.pkl, /tmp/tableS1.pkl,
+	  /tmp/keep_profiles.pkl and /tmp/jaspar_final.pkl; none is in the repository
+	+ Commit those inputs, or a script that regenerates them from Table S1 and JASPAR with checksums
+	+ Add a database identifier separate from the package version, so a code-only release is
+	  distinguishable from one that changes the table
+
+- Redundancy filter merges neighbouring spacings
+	+ Sahu set: ACGTnnnACGT, ACGnnnACGT, ACGTnnnnnnnACGT and TCATnnnGTCG are rejected as similar at 1.00
+	  to other members of the same CREB ACGT series that are reported
+	+ Cause: the gap columns carry no information, so the informative columns agree and the pair is called
+	  the same motif. Needs the gap-structure condition that replicate.same_motif applies
+	+ Decide first whether two spacings of a dimer are two motifs. If they are, the filter is wrong here
+
+- Rejected candidates keep no matrix
+	+ A rejected record carries only iterations, original_seed, reason and similarity, so the significance
+	  of a rejection cannot be tested at all
+	+ Needed before any claim that the filters reject only junk
+
+- Replication tiers are weak on some sets
+	+ keratinocyte top-10k separates gold from silver by 16 points against 41 on average, while 80%
+	  subsampling does better there (29-33 points)
+	+ Understand why before trusting tiers on that kind of set. Halves win on average and cost less, so the
+	  default stands, but the advantage is not universal
+
+- Representative set
+	+ Drop the 38 JASPAR entries that are redundant under the final criterion
+
+- Propagate to the other repos (motifscan first, then outward)
+	+ localmax-motif: topographical prominence belongs with the local-maximum tool itself
+	+ seedextender, autoseed_v2.3.py, notebook core.py: prominence, and the .pfme writer if it earns its keep
+	+ bestmotif: the motif_class column in its TSV
+	+ motifsimilarity_v3.c, autoseed_v2.3.py, notebook core.py: the symmetric half-exponent stringency
+	  normalisation on the column statistic
+
 - Stringency
   + Correct exponential bias by comparing multiple SELEX rounds or from bound and unbound (fiber-SELEX)
   + Estimate TF activity in cells from stringency of identified motif
