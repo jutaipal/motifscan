@@ -763,3 +763,4 @@ int tss_get_softmask(void) { return seq_softmask; }
 #include "keepfeat.c"   /* ADDED: keep_features (genint -keepfeatures) */
 #include "prominence.c"  /* ADDED: topographical prominence of k-mer local maxima */
 #include "shoulder.c"    /* ADDED: shoulders of a dominant k-mer */
+#include "orient.c"      /* ADDED: one pass for many wildcard patterns (palindrome orientation) */

@@ -1419,6 +1419,72 @@ def _flip_pair_counts(x):
     return x[::-1][:, _RC_PAIR].copy()
 
 
+def _orient_palindromic_motifs(motifs, signal, background, reg_s, reg_b, best_match, nth, svg, B=50):
+    """ADDED (orient_palindromes=True): see orient.py. Replaces counts and wide_counts of a palindromic-seed motif
+    by the oriented matrix when the data support it. Returns the summary dict."""
+    from . import orient as _o
+    from .bestmatch import best_motif
+    cand = []
+    for m in motifs:
+        sd = m["refined_seed"]
+        if not _o.is_self_rc(sd):
+            continue
+        la, ra = m.get("reported_flanks") or (0, 0)
+        wn = np.asarray(m["wide_counts"]).shape[1] - len(sd)
+        if np.asarray(m["counts"]).shape[1] != len(sd) - int(la) + int(ra) or wn < 0 or wn % 2:
+            m["orientation"] = {"decision": "untested", "reason": "matrix columns do not match seed and reported flanks"}
+            continue                                         # e.g. merged motifs: no safe column mapping
+        cand.append(m)
+    if not cand:
+        return {"tested": 0, "oriented": 0}
+    fl = 3
+    for m in cand:
+        la, ra = m.get("reported_flanks") or (0, 0)
+        fw = (np.asarray(m["wide_counts"]).shape[1] - len(m["refined_seed"])) / 2.0
+        fl = max(fl, -int(la), int(ra), int(math.ceil(fw)))
+    seeds = sorted({m["refined_seed"] for m in cand})
+    ok = [sd for sd in seeds if len(sd) + 2 * fl <= 32]
+    res = dict(zip(ok, _o.orient_seeds(ok, signal, background, flank=fl, B=B, reg_signal=reg_s,
+                                       reg_background=reg_b))) if ok else {}
+    n_or = 0
+    for m in cand:
+        r = res.get(m["refined_seed"])
+        if r is None:
+            m["orientation"] = {"decision": "untested", "reason": "seed + flanks longer than 32 bases"}
+            continue
+        info = {k: r.get(k) for k in ("stat", "bic_threshold", "p", "p_lower_bound", "windows", "n", "pi_bg",
+                                      "flank", "lambda", "arrangement", "reason")}
+        info["decision"] = "palindromic"
+        m["orientation"] = info
+        if not r["oriented"]:
+            continue
+        th = np.asarray(r["theta"])
+        ic = (th * np.log2(4.0 * th)).sum(1)
+        h = th.shape[0] // 2
+        if ic[:h].sum() < ic[-h:].sum():                     # deterministic strand: the more informative half first
+            th = th[::-1, ::-1]
+        la, ra = m.get("reported_flanks") or (0, 0)
+        c = np.asarray(m["counts"], float)
+        wc = np.asarray(m["wide_counts"], float)
+        a = fl + int(la)
+        fw = (wc.shape[1] - len(m["refined_seed"])) // 2
+        aw = fl - fw
+        m["palindromic_counts"], m["palindromic_wide_counts"] = m["counts"], m["wide_counts"]
+        m["counts"] = th[a:a + c.shape[1]].T * c.sum(0)[None, :]
+        m["wide_counts"] = th[aw:aw + wc.shape[1]].T * wc.sum(0)[None, :]
+        m["tf"] = predict_tf(m["counts"])
+        if m.get("svg") is not None:
+            m["svg"] = svg_logo(m["counts"])
+        if m.get("best_match") is not None:
+            opts = dict(gapped=8) if best_match is True else dict(best_match)
+            bm = best_motif(m["counts"], threads=nth, name=m["name"], **opts)
+            m["best_match"]["alignment"] = bm.get("alignment")
+            m["alignment_svg"] = bm.get("svg")
+        info["decision"] = "oriented"
+        n_or += 1
+    return {"tested": len(cand), "oriented": n_or, "flank": fl, "bootstrap": B}
+
+
 def _orient_motifs(motifs, adm_res, best_match, nth, svg):
     """reverse-complements the motifs _flip_wanted picks: matrices, seed, reported flanks, TF arrow, logo and the
     alignment to the best database match (best_motif again on the flipped matrix; the match itself does not
@@ -1637,7 +1703,7 @@ def _autoseed_markov_ladder(call):
 
 # ADDED: argument checks at the autoseed boundary (see _validate.py). Called once per call, before any work.
 _BOOL_ARGS = ("background_correction", "svg", "legacy", "verbose", "adm", "adm_one_per_read", "rescue_jumps",
-              "fast", "pfme", "match_columns", "column_normalise", "orient")   # match_width: see below
+              "fast", "pfme", "match_columns", "column_normalise", "orient", "orient_palindromes")   # match_width: see below
 _INT_ARGS = ("min_k", "max_k", "top_n", "max_extension", "mismatches", "max_iterations", "pad", "adm_sims",
              "adm_outside", "known_top", "similarity_gapped", "column_cols", "shuffle_seed", "markov_order",
              "min_repeat_length")
@@ -1683,7 +1749,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
              match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2,
              markov_orders=(2, 3, 4), suppress_microsatellites=(1, 2, 3, 4), min_repeat_length=6,
-             orient=True):
+             orient=True, orient_palindromes=True):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1848,6 +1914,17 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     to the best database match is on the minus strand. Counts, wide counts, refined seed, reported flanks, TF
     arrow, logo and the alignment are flipped together; original_seed and the name keep the seed as found.
     ADM motifs follow their column counts (no database fallback). motif["orientation_flipped"] says which.
+
+    orient_palindromes (ADDED, default True; not with legacy=True): a motif whose refined seed is its own reverse
+    complement (A, C, G, T and n only) has a matrix that is forced to be palindromic, because the site orientation
+    is latent. After everything else, and before `orient`, one C pass over the signal and the background
+    (tss_pattern_scan) collects the windows (seed +- flank) of all such seeds, and a palindromic and an oriented
+    model are fitted (EM, the background as a fixed mixture component; see orient.py). The matrix is replaced by
+    the oriented one only if a bootstrap from the palindromic fit gives p < 0.05 AND 2 x the log-likelihood gain
+    exceeds the BIC penalty; the palindromic matrices are then kept in motif["palindromic_counts"] and
+    ["palindromic_wide_counts"]. motif["orientation"] holds the test (decision, stat, p, windows, arrangement
+    test). Needs sequence files for signal and background (the Markov backgrounds write one itself); ADM motifs are
+    not re-oriented.
     False = the motifs as found, as before.
     """
     _call = dict(locals())          # ADDED: the arguments of this call, for the half runs
@@ -2285,6 +2362,13 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         summary["families"] = nfam
         log("Families: %d for %d motifs (%s)" % (nfam, len(motifs),
             ", ".join("%s %s" % (m["label"], m["refined_seed"]) for m in motifs[:6]) + (" ..." if len(motifs) > 6 else "")))
+    if orient_palindromes and not legacy and motifs:     # ADDED: oriented matrices where the data support them
+        summary["orient_palindromes"] = _orient_palindromic_motifs(
+            motifs, signal, background, dict(regions=signal_regions, exclude=exclude, pad=pad, summit=summit),
+            dict(regions=background_regions,
+                 exclude=([y for x in (exclude, background_exclude) if x is not None
+                           for y in ([x] if isinstance(x, (str, os.PathLike, dict)) else list(x))] or None)),
+            best_match, nth, svg)
     if orient and not legacy:                            # ADDED: canonical (Jolma) orientation, at the very end
         _orient_motifs(motifs, adm_res, best_match, nth, svg)
     out = {"shoulders": shoulder_hits, "motifs": motifs, "rejected": rejected, "merged_svg": merged_svg(motifs) if (svg and motifs) else None,
