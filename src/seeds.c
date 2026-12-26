@@ -129,6 +129,14 @@ static inline int lm_check_kmer(
         double raw = lm_smooth_kmer_counts(results, file_number, compared_kmer, current_kmer_length,
                                            current_gap_position, current_gap_length, background_subtraction);
         double sd = sqrt(fabs(raw) + fabs(kmer1_incidence) + 1.0);
+        if (d < 0) {   /* ADDED: current k-mer longer than the compared one. Given the shorter k-mer's sites, those of the
+                          longer one are a binomial thinning with f = 4^-|d|, so the noise of E_cur - E_short x f is
+                          f (1 - f) (s + lambda^2 b), not s + E_cur (which was about 2.5 x too large and rejected real
+                          7-mers against their 6-mer neighbour); s and b are the shorter k-mer's signal and background */
+            double f = 1.0; for (int i = 0; i < -d; i++) f *= 0.25;
+            double bgr = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
+            sd = sqrt(f * (1.0 - f) * (fabs(raw) + scale_factor * scale_factor * fabs(bgr)) + 1.0);
+        }
         if (d > 0) {                                     /* longer: must beat the shorter one's sphere share */
             double share = kmer1_incidence;
             for (int i = 0; i < d; i++) share *= 0.25;

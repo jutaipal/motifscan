@@ -1743,13 +1743,13 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              min_similarity=0.1, dinucleotide_correction=None, dinucleotide_table=None, local_prior=200.0,
              adm=True, adm_loop="refine", adm_one_per_read=False, adm_sims=200, adm_alpha=0.01, adm_outside=0,
              rescue_jumps=True, accept_order="fold", leash=None, refine_loop="single", shard_opts=None,
-             known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule="ratio",
+             known=False, known_frac=0.85, known_top=50, mode="denovo", length_rule=None,
              similarity_gapped=6, similarity_prefilter=0.3, similarity_rule="columns",
              prominence=True, shoulder=False, fast=False, pfme=False,
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
              match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2,
              markov_orders=(2, 3, 4), suppress_microsatellites=(1, 2, 3, 4), min_repeat_length=6,
-             orient=True, orient_palindromes=True):
+             orient=True, orient_palindromes=True, seed_min_z="auto"):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1763,9 +1763,17 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
        excess / 4^added bases (the share a non-informative position would keep); an extension must exceed the
        seed by z x Poisson sd; the best-scoring local maximum is kept. True: incremental-excess rule; False:
        seedextender's rule (the most-signal local maximum; used with legacy=True);
-    length_rule how k-mers of different length are compared when seeds are found (see find_seeds): "ratio"
-                (default), "shard", or "both" - the two passes merged, so the high-count short seeds of the
-                ratio rule are kept and the long, low-count seeds the shard rule finds are added.
+    length_rule how k-mers of different length are compared when seeds are found (see find_seeds): "shard"
+                (default; "ratio" with legacy=True), "ratio", or "both" - the two passes merged, so the
+                high-count short seeds of the ratio rule are kept and the long, low-count seeds the shard rule
+                finds are added. CHANGED default (was "ratio"): the shard rule does not over-extend seeds; its
+                noise for a longer k-mer against its shorter neighbour is the binomial thinning of the shorter
+                k-mer's sites, f(1-f)(signal + lambda^2 background) with f = 4^-(added bases).
+    seed_min_z  (ADDED) seeds whose excess is below seed_min_z noise sd, excess / sqrt(signal + lambda^2
+                background), are dropped before the top_n cut, so that abundant short k-mers whose excess is
+                sampling noise cannot fill the top_n and push out a real, longer seed. "auto" (default) is 5.0
+                with length_rule="shard" and no filter otherwise (with the ratio rule the filter was found to
+                remove seeds that the rule relies on); None switches it off; a number sets it.
     mode        "denovo" (default): discovery only; "known": no discovery, only the enrichment of known
                 motifs on these same sequences; "both": discovery, then the known table with the de novo
                 motif that matches each known one (giving `known=` sets mode to "both" by itself).
@@ -1953,8 +1961,15 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         known = True                                     # mode="known"/"both" without known=: whole database
     if conditional not in (True, False, "shard"):
         raise ValueError('conditional must be "shard", True or False')
+    if length_rule is None:                      # ADDED: default "shard", "ratio" with legacy=True
+        length_rule = "ratio" if legacy else "shard"
     if length_rule not in ("ratio", "shard", "both"):
         raise ValueError('length_rule must be "ratio", "shard" or "both"')
+    if seed_min_z != "auto" and seed_min_z is not None:
+        from ._validate import as_number
+        as_number(seed_min_z, "seed_min_z")
+        if seed_min_z < 0:
+            raise ValueError("seed_min_z must be 'auto', None or a number >= 0")
     if similarity_rule not in ("gapped", "columns"):
         raise ValueError('similarity_rule must be "gapped" or "columns"')
     if similarity_gapped is not None and not 2 <= int(similarity_gapped) <= 10:
@@ -2001,6 +2016,13 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     fs = _fs(length_rule)                                # "both" applies the two rules to the same counts
     s = fs["seeds"]
     order = sorted(range(len(s["kmer"])), key=lambda i: s["kmer"][i].encode(), reverse=True)
+    _min_z = (5.0 if length_rule == "shard" else None) if seed_min_z == "auto" else seed_min_z
+    if _min_z is not None and not legacy:        # ADDED: significance of the excess before the top_n cut
+        def _seed_z(i):                          # excess / sd; lambda = (signal - excess) / background
+            sg, bg_, ex_ = float(s["signal"][i]), float(s["background"][i]), float(s["excess"][i])
+            lam = (sg - ex_) / bg_ if bg_ > 0 else 1.0
+            return ex_ / math.sqrt(max(sg + lam * lam * bg_, 1.0))
+        order = [i for i in order if _seed_z(i) >= _min_z]
     if seed_sort == "signal":
         order = sorted(order, key=lambda i: -int(s["signal"][i]))[:int(top_n) + 1][:int(top_n)]
     else:                 # ADDED: rank by excess = signal - background x scale (subtraction, as the local maxima)
@@ -2350,7 +2372,8 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                "rejected": len(rejected), "reads": reads, "legacy": bool(legacy),
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"],
                "settings": {                         # ADDED: provenance, stamped into written .svg files
-                   "seed_sort": seed_sort, "count_threshold": count_threshold, "top_n": int(top_n),
+                   "seed_sort": seed_sort, "length_rule": length_rule, "seed_min_z": _min_z,
+                   "count_threshold": count_threshold, "top_n": int(top_n),
                    "conditional": conditional, "z": z, "refine_loop": refine_loop,
                    "similarity_rule": similarity_rule, "similarity_cutoff": similarity_cutoff,
                    "similarity_gapped": similarity_gapped, "column_z": column_z,
