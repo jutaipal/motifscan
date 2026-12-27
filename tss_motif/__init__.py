@@ -113,6 +113,10 @@ _lib.tss_motif_counts.restype = ctypes.c_int
 _lib.tss_motif_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
                                   ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
                                   ndpointer(np.float64, flags="C"), ctypes.c_int]
+_lib.tss_motif_counts_var.restype = ctypes.c_int
+_lib.tss_motif_counts_var.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_int,
+                                      ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,
+                                      ndpointer(np.float64, flags="C"), ndpointer(np.float64, flags="C"), ctypes.c_int]
 _lib.tss_motif_dinuc_table.argtypes = [_vp, ndpointer(np.float64, flags="C")]
 _lib.tss_motif_adm_counts.argtypes = [_vp, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,   # ADDED
                                       ndpointer(np.float64, flags="C"), ndpointer(np.int32, flags="C"), _long,

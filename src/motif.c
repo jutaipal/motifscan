@@ -232,6 +232,7 @@ typedef struct {
     double gp[4][4];        /* dinucleotide probabilities of the correction model (background or user table) */
     float *tcnt[2];         /* per tile: dinucleotide counts of the tile core, both strands [ntiles][16] */
     double *tdr[2];         /* per tile: local factors [ntiles][16] (tss_motif_set_dinuc) */
+    double tile_L[2], tile_L2[2];   /* sum(L_t) and sum(L_t^2) of tile core lengths for sequence-level variance */
 } MotifData;
 
 static void mm_free(MotifData *d)
@@ -411,6 +412,9 @@ void *tss_motif_data_new(const char *bg_path, const char *sig_path, int kmer_len
         if (!d->tcnt[f] || !d->tdr[f]) { *err = -1; mm_free(d); return NULL; }
         for (int ti = 0; ti < d->ntiles[f]; ti++) {
             MTile *T = &d->tiles[f][ti];
+            double dl = (double)(T->own_hi - T->own_lo);
+            d->tile_L[f] += dl;
+            d->tile_L2[f] += dl * dl;
             const uint8_t *cc = d->codes[f] + T->coff;
             float *c = d->tcnt[f] + (size_t)ti * 16;
             for (size_t j = T->own_lo; j < T->own_hi && j + 1 < T->len; j++) {
@@ -453,7 +457,7 @@ static void mm_lambda(MotifData *d, double lambda_in, double *lambda_out, double
 
 typedef struct {
     MotifData *d; const char *const *seeds; int nseeds; int multinomial; atomic_int *next;
-    double *out; int *width; long *matched; int err; int dinuc;
+    double *out; int *width; long *matched; double *matched_var; int err; int dinuc;
 } MWork;
 
 #define MM_OUTW 40     /* MAX_WIDTH_OF_PWM: output columns per seed */
@@ -482,20 +486,22 @@ static void *mm_worker(void *arg)
         for (int i = 0; i < 2; i++) count_pwm_init(&cp[i], qp.name, qp.width + 2 * FLANK_WIDTH + 1, 0.0);
         for (int f = 0; f < 2; f++) {
             long matched = 0;
+            double sum_x2 = 0.0, sum_xl = 0.0;
             struct count_pwm *outp = &cp[f];
             for (int t = 0; t < d->ntiles[f]; t++) {
                 MTile *T = &d->tiles[f][t];
                 uint64_t *A = d->fw[f] + T->woff, *R = d->rv[f] + T->woff;
+                long thits = 0;
                 if (d->legacy) {               /* reproduce the program: see header */
                     short int n1 = Findpwmmatch_from_bitstream(&qp, cutoff, R, T->len, &m, la);
                     if (n1) {
-                        matched += m.position[0];
+                        thits += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
                             Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, R, scratch, T->len, NULL, 1.0, 0);
                     }
                     uint64_t *second = n1 ? R : A;
                     if (Findpwmmatch_from_bitstream(&qp, cutoff, second, T->len, &m, la)) {
-                        matched += m.position[0];
+                        thits += m.position[0];
                         for (int i = 1; i <= m.position[0]; i++)
                             Multinomial_add_to_pwm_from_bitstream(outp, &qp, m.position[i], m.score[i], cutoff, second, scratch, T->len, NULL, 1.0, 0);
                     }
@@ -507,7 +513,7 @@ static void *mm_worker(void *arg)
                             size_t p = (size_t)m.position[i];
                             size_t start = s ? T->len - p - qp.width : p;   /* forward-strand start */
                             if (start < T->own_lo || start >= T->own_hi) continue;
-                            matched++;
+                            thits++;
                             double wt = 1.0;               /* dinucleotide correction: site + 5 flanking bases */
                             if (w->dinuc) {                /* 1: site + flanks, 2: site, 3: site, local model */
                                 const uint8_t *cc = d->codes[f] + T->coff;
@@ -522,8 +528,27 @@ static void *mm_worker(void *arg)
                         }
                     }
                 }
+                matched += thits;
+                if (thits > 0) {
+                    double dx = (double)thits;
+                    double dl = (double)(T->own_hi - T->own_lo);
+                    sum_x2 += dx * dx;
+                    sum_xl += dx * dl;
+                }
             }
             w->matched[2 * si + f] = matched;
+            if (w->matched_var) {
+                /* ADDED: sequence-level variance sum_t (X_t - r * L_t)^2 floored at Poisson S.
+                   Equals S under independent Poisson hits; inflates automatically for overdispersed
+                   repeats/clustered hits and within-sequence strand correlation (palindromes). */
+                double var = (double)matched;
+                if (d->tile_L[f] > 0.0) {
+                    double r = (double)matched / d->tile_L[f];
+                    double vseq = sum_x2 - 2.0 * r * sum_xl + r * r * d->tile_L2[f];
+                    if (vseq > var) var = vseq;
+                }
+                w->matched_var[2 * si + f] = var;
+            }
         }
         int W = cp[1].width;
         w->width[si] = W;
@@ -545,8 +570,8 @@ out:
 /* PWM counts for seeds (IUPAC, n = N). out [nseeds][2 files][4][40]: raw counts (0 = background, 1 = signal);
    width[nseeds] = seed width + 11 (column 0 unused, as printed by the program from column 1).
    lambda_sf [2] = lambda, size factor (corrected signal = signal * size factor - lambda * background). */
-int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomial, double lambda_in, int nthreads,
-                     double *out, int *width, long *matched, double *lambda_sf, int dinuc)
+int tss_motif_counts_var(void *h, const char *seeds_blob, int nseeds, int multinomial, double lambda_in, int nthreads,
+                         double *out, int *width, long *matched, double *matched_var, double *lambda_sf, int dinuc)
 {
     MotifData *d = h;
     if (!d || nseeds < 1 || multinomial < 0 || nthreads < 1) return -2;
@@ -555,8 +580,8 @@ int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomia
     if (!seeds || !mw || !th) { free(seeds); free(mw); free(th); return -1; }
     for (int i = 0; i < nseeds; i++) { seeds[i] = seeds_blob; seeds_blob += strlen(seeds_blob) + 1; }
     atomic_int next; atomic_store(&next, 0);
-    for (int t = 0; t < nthreads; t++) mw[t] = (MWork){ d, seeds, nseeds, multinomial, &next, out, width, matched, 0,
-                                                         d->legacy ? 0 : dinuc };
+    for (int t = 0; t < nthreads; t++) mw[t] = (MWork){ d, seeds, nseeds, multinomial, &next, out, width, matched,
+                                                         matched_var, 0, d->legacy ? 0 : dinuc };
     int started = start_threads(th, nthreads, mm_worker, mw, sizeof(MWork));
     if (started == 0) mm_worker(&mw[0]);
     for (int t = 0; t < started; t++) pthread_join(th[t], NULL);
@@ -565,6 +590,13 @@ int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomia
     mm_lambda(d, lambda_in, &lambda_sf[0], &lambda_sf[1]);
     free(seeds); free(mw); free(th);
     return rc;
+}
+
+int tss_motif_counts(void *h, const char *seeds_blob, int nseeds, int multinomial, double lambda_in, int nthreads,
+                     double *out, int *width, long *matched, double *lambda_sf, int dinuc)
+{
+    return tss_motif_counts_var(h, seeds_blob, nseeds, multinomial, lambda_in, nthreads,
+                                out, width, matched, NULL, lambda_sf, dinuc);
 }
 
 void tss_motif_reads(void *h, long *out) { MotifData *d = h; out[0] = d->reads[0]; out[1] = d->reads[1]; }

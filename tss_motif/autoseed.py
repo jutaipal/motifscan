@@ -105,7 +105,7 @@ class MotifSource:
             raise ValueError("mismatches must be within 0..19")
         n = len(seeds)
         out = np.zeros((n, 2, 4, 40)); width = np.zeros(n, np.int32)
-        matched = np.zeros(2 * n, np.dtype("l")); ls = np.zeros(2)
+        matched = np.zeros(2 * n, np.dtype("l")); matched_var = np.zeros(2 * n, np.float64); ls = np.zeros(2)
         blob = b"".join(s.encode() + b"\0" for s in seeds)
         lam_in = 0.0 if lambda_ is None else float(lambda_)
         if dinucleotide_table is not None:
@@ -115,9 +115,9 @@ class MotifSource:
             _lib.tss_motif_set_dinuc(self._h, tb.ctypes.data, float(local_prior))
         else:
             _lib.tss_motif_set_dinuc(self._h, None, float(local_prior))
-        rc = _lib.tss_motif_counts(self._h, blob, n, int(mismatches), lam_in, _threads(threads), out, width,
-                                   matched, ls, {False: 0, None: 0, True: 1, "flanks": 1, "site": 2,
-                                                 "local": 3}[dinucleotide_correction])
+        rc = _lib.tss_motif_counts_var(self._h, blob, n, int(mismatches), lam_in, _threads(threads), out, width,
+                                       matched, matched_var, ls, {False: 0, None: 0, True: 1, "flanks": 1, "site": 2,
+                                                                  "local": 3}[dinucleotide_correction])
         if rc != 0:
             raise RuntimeError("motif building failed: %s" % _ERR.get(rc, rc))
         lam, sf = float(ls[0]), float(ls[1])
@@ -131,6 +131,8 @@ class MotifSource:
                 cor = sig.copy()
             res.append({"seed": s, "counts": cor, "signal_counts": sig.copy(), "background_counts": bg.copy(),
                         "matched_signal": int(matched[2 * i + 1]), "matched_background": int(matched[2 * i]),
+                        "matched_signal_var": float(matched_var[2 * i + 1]),
+                        "matched_background_var": float(matched_var[2 * i]),
                         "lambda": lam if (background_correction or self.legacy) else 0.0, "sizefactor": sf})
         return res
 
@@ -670,9 +672,26 @@ def _seed_counts(r, reads):
             "background_percent": pct(r["matched_background"], reads["background"])}
 
 
+_RC_SEED = str.maketrans("ACGTRYMKWSBDHVNacgtrymkwsbdhvn", "TGCAYRKMWSVHDBNtgcayrkmwsvhdbn")
+
+
+def _rc_seed(s):
+    return s.translate(_RC_SEED)[::-1]
+
+
 def _site_z(r):
     """excess / sd, sd^2 = signal matches + (lambda / size factor)^2 x background matches"""
     v = r["matched_signal"] + (r["lambda"] / r["sizefactor"]) ** 2 * r["matched_background"]
+    return _site_excess(r) / np.sqrt(v) if v > 0 else 0.0
+
+
+def _site_z_seq(r):
+    """ADDED: sequence-level variance z: excess / sd with sd^2 = max(S, Var_seq(S)) + (lambda / sizefactor)^2 x
+    max(B, Var_seq(B)). Reduces to _site_z under independent Poisson hits and inflates automatically for
+    overdispersed repeats / clustered peaks and within-sequence strand correlation."""
+    vs = r.get("matched_signal_var", r["matched_signal"])
+    vb = r.get("matched_background_var", r["matched_background"])
+    v = vs + (r["lambda"] / r["sizefactor"]) ** 2 * vb
     return _site_excess(r) / np.sqrt(v) if v > 0 else 0.0
 
 
@@ -1118,7 +1137,7 @@ def adm_svg(adm_motifs):
 
 def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, length_cutoff, max_iterations,
                motif_z, min_fold, similarity_cutoff, sims, alpha, nth, log, svg, rescue=True, order="fold",
-               leash=None, refine_loop="full"):
+               leash=None, refine_loop="full", accept_fn=None):
     rng = np.random.default_rng(0)
     acache = {}
 
@@ -1162,7 +1181,11 @@ def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, le
                 it += 1
             if not fail and new:
                 run([new])
-                if cache[new[:MAX_SEED]][4] < motif_z:
+                if accept_fn is not None:
+                    acc_by, acc_fail, _, _ = accept_fn(new)
+                    if acc_by is None:
+                        fail = acc_fail
+                elif cache[new[:MAX_SEED]][4] < motif_z:
                     fail = "not enriched"
                 elif min_fold and cache[new[:MAX_SEED]][5] < min_fold:
                     fail = "low enrichment"
@@ -1197,6 +1220,8 @@ def _adm_track(src, ext_seeds, loop, one, pwm_end, run, excess, cache, g_cut, le
 
             def _enr(sd):
                 run([sd])
+                if accept_fn is not None:
+                    return accept_fn(sd)[0] is not None
                 return cache[sd[:MAX_SEED]][4] >= motif_z and not (min_fold and cache[sd[:MAX_SEED]][5] < min_fold)
             rescued = _rescue_jump(seed0, acons, _cnt, excess, _sim, _enr, length_cutoff, max_iterations,
                                    [m_["refined_seed"] for m_ in motifs])
@@ -1749,7 +1774,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
              column_z=4.0, column_shift=0.15, column_cols=1, report_width="ic", report_ic=0.40,
              match_width=True, match_columns=True, column_normalise=True, shuffle_seed=0, markov_order=2,
              markov_orders=(2, 3, 4), suppress_microsatellites=(1, 2, 3, 4), min_repeat_length=6,
-             orient=True, orient_palindromes=True, seed_min_z="auto"):
+             orient=True, orient_palindromes=True, seed_min_z="auto", exact_z="auto"):
     """De novo motifs, as autoseed_v2.2.py `bg signal min_k max_k top_n max_extension count_threshold
     length_cutoff mismatches similarity_cutoff`, in memory.
 
@@ -1774,6 +1799,14 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 sampling noise cannot fill the top_n and push out a real, longer seed. "auto" (default) is 5.0
                 with length_rule="shard" and no filter otherwise (with the ratio rule the filter was found to
                 remove seeds that the rule relies on); None switches it off; a number sets it.
+    exact_z     (ADDED) exact-pattern (mismatches=0) fallback acceptance threshold using sequence-level
+                variance (sum_t (X_t - r L_t)^2 floored at Poisson counts). Sharp, specific motifs such as
+                AP-1 (TGACTCA) or CRE (TGACGTCA) can fail the mismatches=1 PWM enrichment test because their
+                single-mismatch neighbours are unenriched and swamp the exact site; when exact_z is set, a
+                seed failing the mismatches=1 test is still accepted if its exact-pattern sequence-level z >=
+                exact_z (and fold >= min_fold), tagged accepted_by="exact" and tier="copper" (with the
+                replicate halves result kept in tier_halves). "auto" (default) is 6.0 with length_rule="shard"
+                and None otherwise; None switches it off; a number sets it.
     mode        "denovo" (default): discovery only; "known": no discovery, only the enrichment of known
                 motifs on these same sequences; "both": discovery, then the known table with the de novo
                 motif that matches each known one (giving `known=` sets mode to "both" by itself).
@@ -1970,6 +2003,11 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
         as_number(seed_min_z, "seed_min_z")
         if seed_min_z < 0:
             raise ValueError("seed_min_z must be 'auto', None or a number >= 0")
+    if exact_z != "auto" and exact_z is not None:
+        from ._validate import as_number
+        as_number(exact_z, "exact_z")
+        if exact_z < 0:
+            raise ValueError("exact_z must be 'auto', None or a number >= 0")
     if similarity_rule not in ("gapped", "columns"):
         raise ValueError('similarity_rule must be "gapped" or "columns"')
     if similarity_gapped is not None and not 2 <= int(similarity_gapped) <= 10:
@@ -2024,9 +2062,22 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             return ex_ / math.sqrt(max(sg + lam * lam * bg_, 1.0))
         order = [i for i in order if _seed_z(i) >= _min_z]
     if seed_sort == "signal":
-        order = sorted(order, key=lambda i: -int(s["signal"][i]))[:int(top_n) + 1][:int(top_n)]
+        order = sorted(order, key=lambda i: -int(s["signal"][i]))
     else:                 # ADDED: rank by excess = signal - background x scale (subtraction, as the local maxima)
-        order = sorted(order, key=lambda i: -float(s["excess"][i]))[:int(top_n)]
+        order = sorted(order, key=lambda i: -float(s["excess"][i]))
+    if not legacy:        # ADDED: deduplicate exact reverse-complement pairs before top_n (strand-symmetric)
+        _seen_rc, _dedup = set(), []
+        for i in order:
+            km = s["kmer"][i]
+            canon = min(km, _rc_seed(km))
+            if canon not in _seen_rc:
+                _seen_rc.add(canon)
+                _dedup.append(i)
+        order = _dedup
+    if seed_sort == "signal":
+        order = order[:int(top_n) + 1][:int(top_n)]
+    else:
+        order = order[:int(top_n)]
     seeds = {k: ([v[i] for i in order] if isinstance(v, list) else np.asarray(v)[order]) for k, v in s.items()}
     log("Found %d initial seeds" % len(order))
     if not order:
@@ -2099,8 +2150,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             out.append(similarity_as_autoseed(motif_similarity(a, c, gapped=g, fix_zero_columns=not legacy,
                                                                only_gapped=True)["gapped"]))
         return out
+    _exact_z = (6.0 if length_rule == "shard" else None) if exact_z == "auto" else exact_z
+    if legacy or int(mismatches) == 0:
+        _exact_z = None
     with MotifSource(signal, background, 8, nacgt, _legacy=legacy, **reg) as src:
         cache = {}
+        exact_cache = {}
 
         def run(seed_list):
             todo = list(dict.fromkeys(x[:MAX_SEED] for x in seed_list if x and x[:MAX_SEED] not in cache))
@@ -2116,6 +2171,29 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                     cache[r["seed"]] = (pr, cons, _seed_counts(r, src.reads), _site_excess(r), _site_z(r),
                                         _site_fold(r))
             return [cache[x[:MAX_SEED]][:3] for x in seed_list]
+
+        def run_exact(seed_list):
+            todo = list(dict.fromkeys(x[:MAX_SEED] for x in seed_list if x and x[:MAX_SEED] not in exact_cache))
+            if todo:
+                for r in src.build(todo, 0, background_correction, None, nth, False):
+                    exact_cache[r["seed"]] = (_site_z_seq(r), _site_fold(r), _seed_counts(r, src.reads))
+            return [exact_cache[x[:MAX_SEED]] for x in seed_list]
+
+        def eval_accept(sd):
+            """Check PWM enrichment first, then optional exact-pattern sequence-level z fallback.
+            Returns (accepted_by_or_None, fail_reason_or_None, z, fold)."""
+            k = sd[:MAX_SEED]
+            run([k])
+            z1, f1 = float(cache[k][4]), float(cache[k][5])
+            if z1 >= motif_z and not (min_fold and f1 < min_fold):
+                return "pwm", None, z1, f1
+            fail_reason = "not enriched" if z1 < motif_z else "low enrichment"
+            if _exact_z is not None:
+                z0, f0, _ = run_exact([k])[0]
+                if z0 >= _exact_z and not (min_fold and f0 < min_fold):
+                    return "exact", None, float(z0), float(f0)
+                return None, fail_reason, float(z0), float(f0)
+            return None, fail_reason, z1, f1
 
         def excess(seed):
             run([seed])
@@ -2158,12 +2236,33 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 cur, it = nw, it + 1
             return nw, None
         order_idx = list(enumerate(ext_seeds, start=1))
-        if accept_order in ("z", "fold") and not legacy:   # ADDED: best refined motif first
+        if _exact_z is not None and expect:         # batch exact-pattern counts once for all PWM-failing final seeds
+            _need_ex = []
+            for _, s_ in order_idx:
+                nw, fl = final_seed(s_)
+                if nw and not fl:
+                    k_ = nw[:MAX_SEED]
+                    run([k_])
+                    if cache[k_][4] < motif_z or (min_fold and cache[k_][5] < min_fold):
+                        _need_ex.append(k_)
+            if _need_ex:
+                run_exact(_need_ex)
+        if accept_order in ("z", "fold") and not legacy:   # ADDED: best refined motif first (pwm before exact/copper)
             zs, col = {}, 4 if accept_order == "z" else 5
             for i_, s_ in order_idx:
                 nw, fl = final_seed(s_)
-                zs[i_] = float(cache[nw[:MAX_SEED]][col]) if (nw and not fl and run([nw])) else float("-inf")
-            order_idx.sort(key=lambda x: -zs[x[0]])
+                if nw and not fl and run([nw]):
+                    k_ = nw[:MAX_SEED]
+                    if expect:
+                        acc_by, _, az, af = eval_accept(k_)
+                        pri = 0 if acc_by == "pwm" else (1 if acc_by == "exact" else 2)
+                        val = az if accept_order == "z" else af
+                        zs[i_] = (pri, -float(val))
+                    else:
+                        zs[i_] = (0, -float(cache[k_][col]))
+                else:
+                    zs[i_] = (3, float("inf"))
+            order_idx.sort(key=lambda x: zs[x[0]])
         def _todo():                                     # ADDED: "augment" = the single build for every seed,
             two = refine_loop in ("augment", "union")    # then the loop for the seeds it gave no motif for;
             first = "single" if two else refine_loop     # "union" = the loop for every seed, whether or not the
@@ -2222,24 +2321,27 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                 rejected.append({"original_seed": seed0, "reason": fail or "no consensus", "iterations": path})
                 log("Seed %s: %s" % (seed0, fail))
                 continue
-            if expect and run([new])[0] is not None and cache[new[:MAX_SEED]][4] < motif_z:   # ADDED
-                pwm_end[seed0] = ("not enriched", new)
-                rejected.append({"original_seed": seed0, "reason": "not enriched", "iterations": path,
-                                 "z": float(cache[new[:MAX_SEED]][4])})
-                log("Seed %s: not enriched" % seed0)
-                continue
-            if expect and min_fold and cache[new[:MAX_SEED]][5] < min_fold:                       # ADDED
-                pwm_end[seed0] = ("low enrichment", new)
-                rejected.append({"original_seed": seed0, "reason": "low enrichment", "iterations": path,
-                                 "fold": float(cache[new[:MAX_SEED]][5])})
-                log("Seed %s: low enrichment" % seed0)
-                continue
+            acc_by = "pwm"
+            if expect and run([new])[0] is not None:                                            # ADDED
+                acc_by, acc_fail, acc_z, acc_f = eval_accept(new)
+                if acc_by is None:
+                    pwm_end[seed0] = (acc_fail, new)
+                    rej = {"original_seed": seed0, "reason": acc_fail, "iterations": path,
+                           "z": float(cache[new[:MAX_SEED]][4]), "fold": float(cache[new[:MAX_SEED]][5])}
+                    if _exact_z is not None and new[:MAX_SEED] in exact_cache:
+                        rej["exact_z"] = float(exact_cache[new[:MAX_SEED]][0])
+                        rej["exact_fold"] = float(exact_cache[new[:MAX_SEED]][1])
+                    rejected.append(rej)
+                    log("Seed %s: %s" % (seed0, acc_fail))
+                    continue
             trimmed = [_trim(row, len(new)) for row in final]
             counts = np.array([[float(v) for v in row] for row in trimmed])
             wide = np.array([[float(v) for v in row] for row in final])
             added = (0, 0)
-            if report_width == "ic" and not legacy:      # ADDED: report past the seed where the flanks carry
-                rr = cache[new[:MAX_SEED]][2] if new[:MAX_SEED] in cache else None   # information
+            if report_width == "ic" and not legacy and acc_by != "exact":  # ADDED: report past the seed where the
+                rr = cache[new[:MAX_SEED]][2] if new[:MAX_SEED] in cache else None   # flanks carry information (not for
+                                                                                     # exact-only motifs whose mm=1 flanks
+                                                                                     # can be net-depleted and zero-clamped)
                 bq = None
                 if isinstance(rr, dict) and rr.get("background_counts") is not None:
                     b = np.asarray(rr["background_counts"], float)
@@ -2261,12 +2363,12 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                     return any(v > similarity_cutoff for v in sims(cn))
 
                 def _enr(sd):
-                    run([sd])
-                    return cache[sd[:MAX_SEED]][4] >= motif_z and not (min_fold and cache[sd[:MAX_SEED]][5] < min_fold)
+                    return eval_accept(sd)[0] is not None
                 rescued = _rescue_jump(seed0, lambda sd: run([sd])[0][1], _cnt, excess, _sim, _enr, length_cutoff,
                                        max_iterations, [m_["refined_seed"] for m_ in motifs])
                 if rescued:
                     new = rescued[0]
+                    acc_by = eval_accept(new)[0] or "pwm"
                     final, sc_new = run([new])[0][0], run([new])[0][2]
                     seed_counts[new] = sc_new
                     path = path + ["rescue"] + rescued[1]["path"]
@@ -2284,13 +2386,21 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             if similarity_prefilter is not None:
                 acc_self.append(_align_self(counts))     # ADDED: for the normalised align prefilter
             name = "refined_model_%d_for_seed_%s.pfm" % (idx, seed0)
+            _knew = new[:MAX_SEED]
+            _fold = (float(exact_cache[_knew][1]) if (acc_by == "exact" and _knew in exact_cache)
+                     else (float(cache[_knew][5]) if _knew in cache else None))
             m = {"name": name, "index": idx, "original_seed": seed0, "refined_seed": new, "counts": counts,
                  "reported_flanks": added,
                  "wide_counts": wide, "tf": predict_tf(counts), "original_counts": seed_counts[seed0],
                  "refined_counts": seed_counts[new], "iterations": path,
-                 "fold": (float(cache[new[:MAX_SEED]][5])        # FIX: signal sites / expected from background,
-                          if new[:MAX_SEED] in cache else None),  # not sites_signal / sites_background
+                 "fold": _fold,                                   # FIX: signal sites / expected from background
+                 "accepted_by": acc_by,
                  "rescued": rescued[1] if rescued else None}
+            if acc_by == "exact" and _knew in exact_cache:
+                m["tier"] = "copper"
+                m["exact_z"] = float(exact_cache[_knew][0])
+                m["exact_fold"] = float(exact_cache[_knew][1])
+                m["exact_counts"] = exact_cache[_knew][2]
             m["svg"] = svg_logo(counts) if svg else None
             if best_match and not legacy:              # ADDED: best database match (bestmotif)
                 from .bestmatch import best_motif
@@ -2333,7 +2443,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
             adm_res = _adm_track(src, ext_seeds, adm_loop, (adm_one_per_read, adm_outside), pwm_end, run, excess, cache, refine_g,
                                  length_cutoff, max_iterations, motif_z, min_fold, similarity_cutoff, adm_sims,
                                  adm_alpha, nth, log, svg, rescue_jumps and refine_loop == "full", accept_order, leash,
-                                 refine_loop)
+                                 refine_loop, accept_fn=(eval_accept if expect else None))
         reads = dict(src.reads)
     if legacy:                                              # the merged SVG read seed_counts at the end
         for m in motifs:
@@ -2373,6 +2483,7 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
                "find_seeds": fs["summary"], "extend_seeds": ex["summary"],
                "settings": {                         # ADDED: provenance, stamped into written .svg files
                    "seed_sort": seed_sort, "length_rule": length_rule, "seed_min_z": _min_z,
+                   "exact_z": _exact_z,
                    "count_threshold": count_threshold, "top_n": int(top_n),
                    "conditional": conditional, "z": z, "refine_loop": refine_loop,
                    "similarity_rule": similarity_rule, "similarity_cutoff": similarity_cutoff,

@@ -120,7 +120,9 @@ def tier_by_halves(motifs, call):
     halves = [[m["refined_seed"] for m in r["motifs"]] for r in runs]
     for m in motifs:
         seen = sum(any(same_motif(m["refined_seed"], s) for s in h) for h in halves)
-        m["tier"] = "gold" if seen == 2 else "silver"
+        htier = "gold" if seen == 2 else "silver"
+        m["tier_halves"] = htier
+        m["tier"] = "copper" if m.get("accepted_by") == "exact" else htier
     return motifs
 
 
@@ -133,7 +135,7 @@ def tiered_autoseed(signal, background, **kw):
     from . import autoseed
 
     full = autoseed(signal, background, **kw)
-    if all(m.get("tier") for m in full["motifs"]):
+    if all(m.get("tier_halves") for m in full["motifs"]):
         return full                                  # autoseed tiered it already unless fast was set
     half_kw = dict(kw)
     half_kw.update(shoulder=False, prominence=False, best_match=False, svg=False)
@@ -159,9 +161,11 @@ def tiered_autoseed(signal, background, **kw):
     halves = [[m["refined_seed"] for m in r["motifs"]] for r in runs]
     for m in full["motifs"]:
         seen = sum(any(same_motif(m["refined_seed"], s) for s in half) for half in halves)
-        m["tier"] = "gold" if seen == 2 else "silver"
+        htier = "gold" if seen == 2 else "silver"
+        m["tier_halves"] = htier
+        m["tier"] = "copper" if m.get("accepted_by") == "exact" else htier
     for blk in full.get("shoulders") or []:
         for h in blk["candidates"]:
             h["tier"] = "bronze"
-    full["tiers"] = {t: sum(m["tier"] == t for m in full["motifs"]) for t in ("gold", "silver")}
+    full["tiers"] = {t: sum(m["tier"] == t for m in full["motifs"]) for t in ("gold", "silver", "copper")}
     return full

@@ -1,0 +1,48 @@
+Exact-pattern fallback acceptance (exact_z) with sequence-level variance and copper tier
+
+Sharp, specific motifs such as AP-1 (TGACTCA), CRE (TGACGTCA), GATA2 (AGATAAG), and
+E-box (GTCAnGTG) were rejected as "not enriched" or "low enrichment" under the
+mismatches=1 PWM gate because their 18-24 unenriched single-mismatch neighbours swamped
+the strongly enriched exact site.
+
+What changed
+- src/motif.c, tss_motif/__init__.py, tss_motif/autoseed.py:
+  - Added tss_motif_counts_var() (keeping tss_motif_counts() ABI intact for asan_harness.c)
+    to compute per-tile sequence-level variance sum_t (X_t - r L_t)^2 floored at Poisson S.
+    Under independent Poisson hits this equals S; on real genomic sequence it inflates
+    automatically for clustered repeats/CpG islands and within-sequence strand correlation.
+  - Added exact_z="auto" to autoseed() (6.0 with length_rule="shard", None with "ratio"
+    or legacy=True; None disables it; a number sets it). Seeds failing the mismatches=1
+    gate are evaluated in one batched mismatches=0 pass against sequence-level z >= exact_z
+    and exact fold >= min_fold. Database matches play no role in acceptance.
+  - Motifs accepted only by the exact-pattern test are ordered after standard ("pwm")
+    motifs so they cannot displace gold/silver motifs, tagged accepted_by="exact" and
+    tier="copper" (with exact_z, exact_fold, exact_counts), and skip report_width="ic"
+    flank extension (whose mismatches=1 flanks can be net-depleted and zero-clamped).
+  - Deduplicated exact reverse-complement seed pairs before top_n when not legacy
+    (extend_seeds and MotifSource.build are strand-symmetric), doubling effective top_n
+    capacity and cutting extension/PWM runtime.
+- tss_motif/replicate.py:
+  - tier_by_halves() and tiered_autoseed() preserve the halves result in tier_halves and
+    keep tier="copper" for accepted_by="exact" motifs; tiered_autoseed() checks
+    tier_halves and includes "copper" in result["tiers"].
+- tests/test_shard_length.py:
+  - Added tests for exact_z defaults/validation, copper tier + tier_halves + tiered_autoseed,
+    sequence-level variance suppression of clustered artifacts, and RC seed deduplication.
+
+Evidence
+- Real-sequence nulls (two independent 10k dinucleotide-matched hg38 window sets vs 50k
+  matched background, ENCFF135AEX composition): naive Poisson exact_z >= 6 leaked 3 FPs
+  on null2 (overdispersion 2.6-3.2x); sequence-level variance gave 0/20 FPs across both
+  nulls at top_n=100, 300 and exact_z=5.0..8.0.
+- Synthetic weak-site + noise grid (6 consensuses x 6 site counts x 8 reps + 40 iid noise):
+  top exact 168/288 (c38d1b1, 74 missed) / 163/288 (1.10.4 ratio, 56 missed) -> 240/288
+  (279/288 any exact, 0 missed); noise FPs 0/40; ~19% faster than c38d1b1.
+- K562 ATAC (ENCFF135AEX top 10k peaks, +/-100 bp, dinucleotide-matched hg38):
+  - top_n=100: 31 motifs (8 gold, 6 silver, 17 copper); the 14 gold/silver motifs match
+    exact_z=None identically, and copper recovers AP-1 (TGACTCAG, 0.81), GATA2 (AGATAAG,
+    0.89), E-box (GTCAnGTG, TFEC 0.98), NRF1 (GCGCnnGCGC, 0.60); 4/17 copper < 0.1 DB.
+  - top_n=300: 42 motifs (10 gold, 10 silver, 22 copper), also recovering CRE (TGACGTCA,
+    ATF4 0.97), BANP (0.84), USF/MYC (CACGTGAC, 0.92), CUX1 (0.77); 5/22 copper < 0.1 DB.
+- Tests: 94/94 pytest tests pass (test_shard_length, test_orient, test_quick,
+  test_validation) and 12/12 checks in test_fixes_2026_12.py pass.
