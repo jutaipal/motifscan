@@ -71,7 +71,7 @@ def _read_matrices(spec):
 
 def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_regions=None,
                  background_regions=None, summit=None, exclude=None, background_exclude=None, pad=0,
-                 threads=None, min_fold=0.0, top=None, denovo=None):
+                 threads=None, min_fold=0.0, top=None, denovo=None, gpu=False):
     """Enrichment of known motifs, signal against background.
 
     signal / background   FASTA (a genome with regions, as in autoseed) or a plain sequence file
@@ -86,6 +86,7 @@ def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_
     denovo                optional autoseed result: adds `denovo_match` (the de novo motif that matches this
                           known motif best) and `denovo_score`, so it is visible which known motifs the de
                           novo run already found
+    gpu                   forwarded to scan_genome (False = C engine; True / 'auto' / 'cuda:0' / 'mps')
 
     Hit counts are per ACGT base actually scanned, so signal and background need not be the same size.
     fold = signal rate / background rate; z = (s - e) / sqrt(e + 1) with e the count expected from the
@@ -104,11 +105,39 @@ def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_
     try:
         sig, _ = _as_fasta(signal, tmp)
         bg, _ = _as_fasta(background, tmp)
-        kw = dict(motifs=motifs, frac=frac, score=score, threads=threads, pad=pad, sort=False)
-        S = scan_genome(sig, regions=signal_regions, exclude=exclude, summit=summit, **kw)
-        B = scan_genome(bg, regions=background_regions,
-                        exclude=background_exclude if background_exclude is not None else exclude,
-                        summit=summit if background_regions is not None else None, **kw)
+        dev = None
+        est_mb = None
+        if gpu:
+            from . import _prepare_regions, _resolve
+            from .gpu_scan import estimate_motif_bases, resolve_gpu_device, scan_genome_gpu, should_fallback_after_gpu_error
+            sel, cut, iss = _resolve(motifs, frac, score, None, None, 0.85)
+            bg_exc = background_exclude if background_exclude is not None else exclude
+            bg_sum = summit if background_regions is not None else None
+            reg_bps = [None, None]
+            if signal_regions is not None:
+                _, ri_s, _, _ = _prepare_regions(signal_regions, exclude, pad, summit)
+                reg_bps[0] = ri_s.get("mask_bp")
+            if background_regions is not None:
+                _, ri_b, _, _ = _prepare_regions(background_regions, bg_exc, pad, bg_sum)
+                reg_bps[1] = ri_b.get("mask_bp")
+            est_mb = estimate_motif_bases([sig, bg], len(sel), regions_bp=reg_bps)
+            dev = resolve_gpu_device(gpu, est_motif_bases=est_mb)
+        if dev is not None:
+            try:
+                S = scan_genome_gpu(sig, sel, cut, iss, 10000, False, signal_regions, exclude, pad, summit, dev,
+                                    counts_only=True)
+                B = scan_genome_gpu(bg, sel, cut, iss, 10000, False, background_regions, bg_exc, pad, bg_sum, dev,
+                                    counts_only=True)
+            except RuntimeError as exc:
+                if not should_fallback_after_gpu_error(gpu, exc, est_mb):
+                    raise
+                dev = None
+        if dev is None:
+            kw = dict(motifs=motifs, frac=frac, score=score, threads=threads, pad=pad, sort=False)
+            S = scan_genome(sig, regions=signal_regions, exclude=exclude, summit=summit, **kw)
+            B = scan_genome(bg, regions=background_regions,
+                            exclude=background_exclude if background_exclude is not None else exclude,
+                            summit=summit if background_regions is not None else None, **kw)
     finally:
         for f in os.listdir(tmp):
             os.unlink(os.path.join(tmp, f))
@@ -119,8 +148,8 @@ def known_motifs(signal, background, motifs=None, frac=0.85, score=None, signal_
     names = [str(x) for x in tab["name"]]
     widths = [int(x) for x in tab["width"]]
     n = len(names)
-    cs = np.bincount(S["hits"]["motif"], minlength=n).astype(np.int64)
-    cb = np.bincount(B["hits"]["motif"], minlength=n).astype(np.int64)
+    cs = S["counts"] if "counts" in S else np.bincount(S["hits"]["motif"], minlength=n).astype(np.int64)
+    cb = B["counts"] if "counts" in B else np.bincount(B["hits"]["motif"], minlength=n).astype(np.int64)
     bs = max(int(S["summary"]["acgt_bases_scanned"]), 1)
     bb = max(int(B["summary"]["acgt_bases_scanned"]), 1)
     return _table(names, widths, cs, cb, bs, bb, frac, score, min_fold, top, denovo)

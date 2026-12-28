@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tss_motif"
-version = "1.10.4"
+version = "1.11.0"
 description = "TF motif scanning, k-mer counting, de novo motif mining (localmax-motif, seedextender, autoseed) and a generative sequence model; C core with NumPy interface"
 requires-python = ">=3.8"
 dependencies = ["numpy"]
-optional-dependencies = {h5 = ["h5py"]}
+optional-dependencies = {h5 = ["h5py"], gpu = ["torch"]}
 
 [tool.setuptools]
 packages = ["tss_motif"]

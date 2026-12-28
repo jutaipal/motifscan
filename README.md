@@ -4,7 +4,7 @@ TF motif scanning, positional analysis, de novo motif discovery and sequence mod
 from DNA sequences and AI-model attributions. C core, Python/NumPy interface.
 Includes 1,987 HT-SELEX, CAP-SELEX, Methyl-HT-SELEX and JASPAR motifs.
 
-Version 1.10.4. [User guide](docs/GUIDE.md) | [Changes](CHANGES.md)
+Version 1.11.0. [User guide](docs/GUIDE.md) | [Changes](CHANGES.md)
 
 ## Why
 
@@ -191,6 +191,7 @@ print(g["hits"][:5])
 
 Hits carry chromosome, position, motif, strand and score.
 Custom matrices can be added using `register_motifs`.
+For large motif panels (`scan_tss`, `scan_genome`, `known_motifs`), pass `gpu=True` (or `gpu="auto"` / `"cuda:0"` / `"mps"`) to use the optional PyTorch `conv1d` backend (`pip install 'tss_motif[gpu]'`). With `gpu=True`, the scanner runs a live device & free-VRAM smoke check: if no healthy GPU is available, modest workloads fall back to the C CPU scanner with a warning, while very large workloads exit cleanly with an actionable error instead of stalling on CPU.
 
 ### Discover motifs from sequence
 
