@@ -243,3 +243,53 @@ def test_model_must_return_one_value_per_sequence():
     r = tm.attribution_motifs(seqs, sc, model=lambda x: np.ones(len(x)), n_test=20, top_n=2,
                               threads=2, svg=False)
     assert r["positive"]["motifs"][0]["model_effect"] == 0.0
+
+
+def test_dinuc_shuffle_preserves_masked_stretches_and_dinucleotides():
+    """Non-ACGT characters (N from microsatellite masking or lowercase soft-masked repeats) used to trigger a
+    plain whole-read shuffle that scattered N/lowercase bases across the read and broke dinucleotide counts."""
+    import random
+    import re
+    from tss_motif.attribution import _dinuc_shuffle
+
+    cases = [
+        "ACGTACGTACGTCGATNNNNNNNNNNGCTAGCTAGCATGC",
+        "acgtacgtACGTTCGATCGTACGTCGATCGTatcgatcgATGCGCTACG",
+        "NNNNACGTACGTACGTNNNN",
+        "ACGTACGTACGTTCGATCGATCGT",
+    ]
+    for rng in (random.Random(7), np.random.default_rng(7)):
+        for s in cases:
+            out = _dinuc_shuffle(s, rng)
+            assert len(out) == len(s)
+            # Non-ACGT positions stay fixed in place
+            for i, ch in enumerate(s):
+                if ch not in "ACGT":
+                    assert out[i] == ch
+                else:
+                    assert out[i] in "ACGT"
+            # Each contiguous uppercase ACGT run keeps its first/last base and exact dinucleotide counts
+            orig_runs = [m.group(0) for m in re.finditer(r"[ACGT]+", s)]
+            out_runs = [m.group(0) for m in re.finditer(r"[ACGT]+", out)]
+            assert [len(x) for x in orig_runs] == [len(x) for x in out_runs]
+            for a, b in zip(orig_runs, out_runs):
+                assert a[0] == b[0] and a[-1] == b[-1]
+                assert sorted(a[j:j + 2] for j in range(len(a) - 1)) == sorted(b[j:j + 2] for j in range(len(b) - 1))
+
+
+def test_dinuc_shuffle_background_with_microsatellite_masking_gives_no_fp(tmp_path):
+    """Random reads containing a microsatellite tract masked to N must not produce false positives or distort
+    background k-mer totals when background='dinucleotide_shuffle'."""
+    sig = _reads(tmp_path, n=4000, length=60, motif=None, seed=99)
+    r = tm.autoseed(str(sig), "dinucleotide_shuffle", min_k=5, max_k=8, top_n=20, threads=2,
+                    fast=True, svg=False, adm=False, best_match=False, suppress_microsatellites=(1, 2, 3, 4))
+    assert r["motifs"] == []
+    fs_sum = r["summary"].get("find_seeds", r["summary"])
+    assert fs_sum["signal"]["acgt_bases_counted"] == fs_sum["background"]["acgt_bases_counted"]
+
+    sig_m = _reads(tmp_path, n=4000, length=60, motif="CACGTGAC", seed=100)
+    rm = tm.autoseed(str(sig_m), "dinucleotide_shuffle", min_k=5, max_k=8, top_n=20, threads=2,
+                     fast=True, svg=False, adm=False, best_match=False, suppress_microsatellites=(1, 2, 3, 4))
+    assert any(s in m["refined_seed"] for m in rm["motifs"] for s in ("CACGTGAC", "GTCACGTG"))
+    fs_m = rm["summary"]["find_seeds"]
+    assert fs_m["signal"]["acgt_bases_counted"] == fs_m["background"]["acgt_bases_counted"]

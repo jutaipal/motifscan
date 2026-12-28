@@ -7,6 +7,7 @@ autoseed's enrichment statistics hold. sign="negative" mines motifs with negativ
 import ctypes
 import itertools
 import os
+import re
 
 import numpy as np
 
@@ -22,6 +23,8 @@ _lib.tss_mem_unregister.argtypes = [ctypes.c_char_p]
 _lib.tss_mem_unregister.restype = None
 
 _ACGT = np.frombuffer(b"ACGT", np.uint8)
+_ACGT_SET = frozenset("ACGT")
+_ACGT_RUN = re.compile(r"[ACGT]+")
 
 
 def _onehot_to_str(x):
@@ -286,18 +289,14 @@ def _seed_mismatches(a, b):
     return best
 
 
-def _dinuc_shuffle(s, rng):
-    """random sequence with the same dinucleotide counts as s (Eulerian path; Altschul & Erickson 1985);
-    sequences with non-ACGT bases: plain shuffle"""
-    if len(s) < 3 or set(s) - set("ACGT"):
-        out = list(s)
-        rng.shuffle(out)
-        return "".join(out)
+def _dinuc_shuffle_acgt(s, rng):
+    """Exact Altschul & Erickson (1985) dinucleotide shuffle on a pure uppercase ACGT string."""
+    if len(s) < 3:
+        return s
     while True:
         ed = {c: [] for c in "ACGT"}
         for a, b in zip(s, s[1:]):
-            if a in ed and b in ed:
-                ed[a].append(b)
+            ed[a].append(b)
         last = s[-1]
         for c in ed:
             rng.shuffle(ed[c])
@@ -320,6 +319,18 @@ def _dinuc_shuffle(s, rng):
     for _ in range(len(s) - 1):
         out.append(next(it[out[-1]]))
     return "".join(out)
+
+
+def _dinuc_shuffle(s, rng):
+    """Random sequence with the same dinucleotide counts as s (Eulerian path; Altschul & Erickson 1985).
+    Non-ACGT characters (e.g. N from microsatellite masking or lowercase soft-masked repeats) stay in place
+    and each contiguous ACGT stretch is dinucleotide-shuffled independently, preserving both the stretch
+    length distribution and exact dinucleotide counts of every unmasked segment."""
+    if len(s) < 3:
+        return s
+    if not (set(s) - _ACGT_SET):
+        return _dinuc_shuffle_acgt(s, rng)
+    return _ACGT_RUN.sub(lambda m: _dinuc_shuffle_acgt(m.group(0), rng), s)
 
 
 def _model_effect(model, counts, seqs, n_test, seed, sign=1, fl=5):

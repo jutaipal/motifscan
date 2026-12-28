@@ -1926,9 +1926,9 @@ def autoseed(signal, background, min_k=5, max_k=8, top_n=100, max_extension=4, c
     and %), iterations (seed path), svg), rejected (list: original_seed, reason), merged_svg, seeds
     (find_seeds result), extensions (extend_seeds best), summary. legacy=True: as the programs (see module doc).
     background="dinucleotide_shuffle" (ADDED): no background file; each signal read is dinucleotide-shuffled on
-    its own (exact counts, Altschul & Erickson 1985; first and last base kept; reads with non-ACGT bases: plain
-    shuffle) and the shuffled reads are the background. Signal must be a sequence file (no regions);
-    shuffle_seed sets the shuffle.
+    its own (exact counts, Altschul & Erickson 1985; first and last base kept; non-ACGT or soft-masked
+    characters stay in place and each contiguous ACGT stretch is dinucleotide-shuffled independently) and the
+    shuffled reads are the background. Signal must be a sequence file (no regions); shuffle_seed sets the shuffle.
     background="markov" (ADDED): no background file; an order-`markov_order` (1..5, default 2) Markov chain is
     fitted on the signal reads (both strands) and sampled to as many reads as the signal, with its length
     distribution; the sampled reads are the background. Signal must be a sequence file (no regions);
