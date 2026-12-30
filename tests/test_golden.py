@@ -1,6 +1,10 @@
-"""Golden test: the default autoseed output on fixed synthetic reads must not change.
-After an INTENDED change, regenerate golden.json and commit it, with the reason in CHANGES.md:
-    cd tests && UPDATE_GOLDEN=1 python -m pytest -q test_golden.py"""
+"""Golden test: verifies that default autoseed recovers both planted motifs (ETS + AP-1)
+as gold-tier hits, keeps spurious non-planted silver discoveries bounded (<= 1), and matches
+the locked golden.json snapshot.
+
+After an INTENDED change, regenerate golden.json and commit it with the reason in CHANGES.md:
+    cd tests && UPDATE_GOLDEN=1 python -m pytest -q test_golden.py
+"""
 import json
 import os
 import random
@@ -11,6 +15,7 @@ import pytest
 import tss_motif as tm
 
 GOLDEN = Path(__file__).with_name("golden.json")
+PLANTED_GOLD = {"ACCGGAAGT", "TGAGTCA"}  # ETS (fwd) and AP-1 (rc of TGACTCA)
 
 
 def _reads(d):
@@ -36,6 +41,18 @@ def test_default_autoseed_output_is_unchanged(tmp_path):
     got = [{"seed": m["original_seed"], "refined": m["refined_seed"], "tier": m["tier"],
             "label": m["label"], "fold": float(m["fold"]), "counts": m["counts"].tolist()}
            for m in result["motifs"]]
+
+    # 1. Scientific invariants: both planted motifs recovered as gold, spurious discoveries bounded
+    gold_seeds = {m["seed"] for m in got if m["tier"] == "gold"}
+    assert PLANTED_GOLD.issubset(gold_seeds), f"Missing planted gold motifs: {PLANTED_GOLD - gold_seeds}"
+    for m in got:
+        if m["seed"] in PLANTED_GOLD:
+            assert m["refined"] == m["seed"], f"Planted motif drifted during refinement: {m}"
+            assert m["fold"] > 3.0, f"Planted motif fold too low: {m['seed']} ({m['fold']})"
+    spurious = [m for m in got if m["seed"] not in PLANTED_GOLD]
+    assert len(spurious) <= 1, f"Too many spurious non-planted discoveries ({len(spurious)}): {[m['seed'] for m in spurious]}"
+
+    # 2. Exact regression snapshot check (gold + bounded silver)
     if os.environ.get("UPDATE_GOLDEN"):
         GOLDEN.write_text(json.dumps(got, indent=1) + "\n")
     want = json.loads(GOLDEN.read_text())

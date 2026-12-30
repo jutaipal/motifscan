@@ -22,6 +22,11 @@ static int lm_compare_counts(const void *a, const void *b) {
     return (*(long int*)b - *(long int*)a); // Sort in descending order
 }
 
+static int lm_compare_doubles_desc(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da < db) ? 1 : (da > db) ? -1 : 0;
+}
+
 /* ----- copied from localmax-motif.c lines 570-623 (lm_smooth_kmer_counts) ----- */
 // smooths counts if smooth parameter is set to 2
 long int lm_smooth_kmer_counts(long int *****results,
@@ -78,6 +83,39 @@ long int lm_smooth_kmer_counts(long int *****results,
     return (original_count + neighbor_average) / 2;
 }
 
+/* F46 fix: subtract background per Hamming-1 neighbor BEFORE taking top-10 average,
+   and apply identically to kmer1 and kmer2 (legacy mode keeps lm_smooth_kmer_counts). */
+static double lm_smoothed_excess(long int *****results,
+                                 short int file_number,
+                                 long int kmer,
+                                 short int kmer_length,
+                                 short int gap_position,
+                                 short int gap_length,
+                                 int background_subtraction,
+                                 double scale_factor) {
+    long int *sig_tab = results[file_number][kmer_length][gap_position][gap_length];
+    long int *bg_tab  = background_subtraction ? results[0][kmer_length][gap_position][gap_length] : NULL;
+    double orig = (double)sig_tab[kmer] - (bg_tab ? (double)bg_tab[kmer] * scale_factor : 0.0);
+    if (background_subtraction != 2) return orig;
+
+    double nb_exc[3 * 20];
+    int count = 0;
+    long int lowbit = 1, highbit = 2;
+    for (short int pos = 0; pos < kmer_length; pos++, lowbit <<= 2, highbit <<= 2) {
+        long int nb1 = lowbit ^ kmer;
+        long int nb2 = highbit ^ kmer;
+        long int nb3 = lowbit ^ nb2;
+        nb_exc[count++] = (double)sig_tab[nb1] - (double)bg_tab[nb1] * scale_factor;
+        nb_exc[count++] = (double)sig_tab[nb2] - (double)bg_tab[nb2] * scale_factor;
+        nb_exc[count++] = (double)sig_tab[nb3] - (double)bg_tab[nb3] * scale_factor;
+    }
+    qsort(nb_exc, count, sizeof(double), lm_compare_doubles_desc);
+    int top_n = (count < 10) ? count : 10;
+    double sum = 0.0;
+    for (int i = 0; i < top_n; i++) sum += nb_exc[i];
+    return 0.5 * (orig + sum / (double)top_n);
+}
+
 /* ADDED: shard rule for the length comparison in seed finding. The default rule is a ratio: a longer k-mer
    wins when its excess beats the shorter one's times kmer_length_difference_cutoff (0.35). Counts fall about
    four-fold per added base whatever the base carries, so a fixed ratio has no notion of how much of the
@@ -103,20 +141,23 @@ static inline int lm_check_kmer(
     double kmer_length_difference_cutoff,
     short int original_kmer_length)  // Added parameter
 {
-    double kmer2_incidence = lm_smooth_kmer_counts(results, file_number, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);   /* CHANGED: double */
+    double kmer2_incidence;
     long int background;
 
-    if (background_subtraction) {
-        if (!lm_legacy_scale) {   /* CHANGED: exact scaling, signal - background * (signal total / background total) */
-            background = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
-            kmer2_incidence -= background * scale_factor;
-        } else
-        if (scale_factor >= 1.0) {
-            background = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
-            kmer2_incidence -= background * (long int)scale_factor;
-        } else {
-            background = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
-            kmer2_incidence = kmer2_incidence * (long int)(1.0/scale_factor) - background;
+    if (background_subtraction && !lm_legacy_scale) {   /* CHANGED: subtract per-neighbor background BEFORE top-10 smoothing */
+        kmer2_incidence = lm_smoothed_excess(results, file_number, compared_kmer, current_kmer_length,
+                                             current_gap_position, current_gap_length,
+                                             background_subtraction, scale_factor);
+    } else {
+        kmer2_incidence = lm_smooth_kmer_counts(results, file_number, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
+        if (background_subtraction) {
+            if (scale_factor >= 1.0) {
+                background = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
+                kmer2_incidence -= background * (long int)scale_factor;
+            } else {
+                background = lm_smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
+                kmer2_incidence = kmer2_incidence * (long int)(1.0/scale_factor) - background;
+            }
         }
     }
     
@@ -230,10 +271,10 @@ short int lm_Localmax(long int *****results, short int file_number, short int cu
 
     // Calculate initial kmer1_incidence
     double kmer1_incidence;   /* CHANGED: double */
-    if (background_subtraction && !lm_legacy_scale) {   /* CHANGED: exact scaling */
-        long int background = lm_smooth_kmer_counts(results, 0, current_kmer, current_kmer_length, current_gap_position, current_gap_length, 1);
-        kmer1_incidence = lm_smooth_kmer_counts(results, file_number, current_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction)
-                         - background * scale_factor;
+    if (background_subtraction && !lm_legacy_scale) {   /* CHANGED: symmetric per-neighbor smoothed excess */
+        kmer1_incidence = lm_smoothed_excess(results, file_number, current_kmer, current_kmer_length,
+                                             current_gap_position, current_gap_length,
+                                             background_subtraction, scale_factor);
     } else
     if (background_subtraction) {
         if (scale_factor >= 1.0) {

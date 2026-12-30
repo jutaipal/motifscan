@@ -831,9 +831,39 @@ static double se_shard_smoothed(long int *******results, SE_SingleAndTripleGapKm
     return (tab[kmer] + (cnt ? (double)sum / cnt : 0.0)) / 2.0;
 }
 
+static int se_compare_doubles_desc(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da < db) ? 1 : (da > db) ? -1 : 0;
+}
+
 static double se_shard_excess(long int *******results, SE_SingleAndTripleGapKmer *g)   /* ADDED */
 {
-    return se_shard_smoothed(results, g, 1) - se_shard_lambda * se_shard_smoothed(results, g, 0);
+    if (se_shard_smooth == 0 || se_shard_smooth == 2) {
+        /* Linear (raw or mean of all neighbors): commutes with subtraction */
+        return se_shard_smoothed(results, g, 1) - se_shard_lambda * se_shard_smoothed(results, g, 0);
+    }
+    /* F46 fix for top10 (nonlinear): subtract background per neighbor BEFORE sorting top 10 */
+    int oob1 = se_Kmer_out_of_range_linear(results, g, 1);
+    int oob0 = se_Kmer_out_of_range_linear(results, g, 0);
+    if (oob1 && oob0) return 0.0;
+    long int *t1 = oob1 ? NULL : results[1][g->original_kmer_number][g->added_length][g->gap_pos[0]][g->gap_pos[1]][g->gap_pos[2]];
+    long int *t0 = oob0 ? NULL : results[0][g->original_kmer_number][g->added_length][g->gap_pos[0]][g->gap_pos[1]][g->gap_pos[2]];
+    long int kmer = g->triplegap_kmer_value;
+    double orig = (t1 ? (double)t1[kmer] : 0.0) - se_shard_lambda * (t0 ? (double)t0[kmer] : 0.0);
+    double nb_exc[3 * 20];
+    int count = 0;
+    for (short int pos = 0; pos < g->added_length; pos++)
+        for (int b = 0; b < 4; b++) {
+            long int nb = (kmer & ~(3L << (2 * pos))) | ((long)b << (2 * pos));
+            if (nb != kmer)
+                nb_exc[count++] = (t1 ? (double)t1[nb] : 0.0) - se_shard_lambda * (t0 ? (double)t0[nb] : 0.0);
+        }
+    if (count == 0) return orig;
+    qsort(nb_exc, count, sizeof(double), se_compare_doubles_desc);
+    int top_n = (count < 10) ? count : 10;
+    double sum = 0.0;
+    for (int i = 0; i < top_n; i++) sum += nb_exc[i];
+    return 0.5 * (orig + sum / (double)top_n);
 }
 
 static double se_shard_null_share(long int kmer, short int added_length)   /* ADDED */

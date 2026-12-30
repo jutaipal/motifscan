@@ -16,6 +16,7 @@ from numpy.ctypeslib import ndpointer
 
 __all__ = ["scan_tss", "scan_genome", "count_kmers", "find_seeds", "extend_seeds", "build_motifs", "MotifSource",
            "autoseed", "motif_similarity", "predict_tf", "svg_logo", "merged_svg", "fit_generative_model",
+           "fit_syntax_model", "generate_syntax_sequences", "compare_syntax_sequences", "parse_pfmc2",
            "generate_sequences", "compare_sequences", "keep_features", "adm_from_counts", "adm_svg", "write_results", "read_adm", "write_adm", "read_pfm", "gc_matched_background", "set_soft_mask", "get_soft_mask", "best_motif", "motif_database", "read_sequences", "markov_fit", "markov_expected",
            "markov_expected_both_strands", "kmer_strings",
            "read_regions", "motif_names", "motif_widths", "HIT_DTYPE", "GENOME_HIT_DTYPE",
@@ -143,7 +144,7 @@ _ERR = {-1: "out of memory", -2: "invalid arguments", -3: "motif index out of ra
         -6: "FASTA record longer than 4,294,967,295 bases", -10: "cannot open FASTA file"}
 
 
-__version__ = "1.11.0"                                 # ADDED: stamped into written .svg files
+__version__ = "1.10.4"                                 # ADDED: stamped into written .svg files
 
 
 def motif_names():
@@ -454,7 +455,7 @@ def _region_summary(info, names, keep, not_in_mask):
 
 
 def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=None, score_cutoffs=None,
-             pos=None, window=None, threads=None, hits=False, gpu=False):
+             pos=None, window=None, threads=None, hits=False):
     """TSS-aligned motif scan of reads (same results as the tss_motif_heatmap CLI, nothing written to disk).
 
     fasta          path to FASTA reads; TSS from the last "pos_N" in each header (or `pos`)
@@ -466,8 +467,6 @@ def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=No
     window         None = all positions with potential matches, N = positions -N..+N
     threads        default: number of CPUs
     hits           also return every match (CLI -hits): 'hits' (HIT_DTYPE) and 'reads'
-    gpu            False (default, C engine); True, 'auto', or a PyTorch device string (e.g. 'cuda:0',
-                   'mps') to run chunked IEEE float32 GPU conv1d scanning (requires torch)
 
     Returns dict: positions (column labels, no 0), rows (motif_+ / motif_-), raw, potential, site, row,
     total (arrays motifs x 2 strands x positions; NaN where the CLI writes NA), motifs (table), summary.
@@ -480,16 +479,6 @@ def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=No
     if window is not None and (int(window) < 1):
         raise ValueError("window must be None (max) or a positive integer")
     sel, cut, iss = _resolve(motifs, frac, score, frac_cutoffs, score_cutoffs, 0.8)
-    if gpu:
-        from .gpu_scan import estimate_motif_bases, resolve_gpu_device, scan_tss_gpu, should_fallback_after_gpu_error
-        est_mb = estimate_motif_bases(fasta, len(sel))
-        dev = resolve_gpu_device(gpu, est_motif_bases=est_mb)
-        if dev is not None:
-            try:
-                return scan_tss_gpu(fasta, posbase, force_pos, sel, cut, iss, window, bool(hits), dev)
-            except RuntimeError as exc:
-                if not should_fallback_after_gpu_error(gpu, exc, est_mb):
-                    raise
     nm, nth = len(sel), _threads(threads)
 
     hitsarr = np.zeros(nm * 2 * REL_N, np.uint64)
@@ -558,7 +547,7 @@ def scan_tss(fasta, posbase, motifs=None, frac=None, score=None, frac_cutoffs=No
 
 
 def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, score_cutoffs=None,
-                tile=10000, threads=None, sort=True, regions=None, exclude=None, pad=0, summit=None, gpu=False):
+                tile=10000, threads=None, sort=True, regions=None, exclude=None, pad=0, summit=None):
     """Scan whole sequences (e.g. chromosomes) for motif matches.
 
     Sequences are split at non-ACGT bases (N, IUPAC codes; lowercase is uppercased) and scanned in tiles
@@ -569,8 +558,6 @@ def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, sc
     exclude        BED file(s) of regions to remove (e.g. repeats, blacklist); alone = whole genome minus these
     pad            extend each region by pad bases on both sides (before exclude is applied)
     summit         use summit +- summit bases (narrowPeak column 10) instead of the whole region
-    gpu            False (default, C engine); True, 'auto', or a PyTorch device string (e.g. 'cuda:0',
-                   'mps') to run chunked IEEE float32 GPU conv1d scanning (requires torch)
     Overlapping or touching regions are merged, so no position is counted twice.
 
     Returns dict: hits (GENOME_HIT_DTYPE: chrom = index into chroms, start = 0-based leftmost base of the
@@ -584,20 +571,6 @@ def scan_genome(fasta, motifs=None, frac=None, score=None, frac_cutoffs=None, sc
     nm, nth = len(sel), _threads(threads)
     if nm > 65535:
         raise ValueError("too many motifs")
-    if gpu:
-        from .gpu_scan import estimate_motif_bases, resolve_gpu_device, scan_genome_gpu, should_fallback_after_gpu_error
-        reg_bp = None
-        if regions is not None:
-            _, rinfo_est, _, _ = _prepare_regions(regions, exclude, pad, summit)
-            reg_bp = [rinfo_est.get("mask_bp")]
-        est_mb = estimate_motif_bases(fasta, nm, regions_bp=reg_bp)
-        dev = resolve_gpu_device(gpu, est_motif_bases=est_mb)
-        if dev is not None:
-            try:
-                return scan_genome_gpu(fasta, sel, cut, iss, tile, bool(sort), regions, exclude, pad, summit, dev)
-            except RuntimeError as exc:
-                if not should_fallback_after_gpu_error(gpu, exc, est_mb):
-                    raise
     rargs, rinfo, rnames, rkeep = _prepare_regions(regions, exclude, pad, summit)
     mot = np.zeros(nm * 3, np.float64)
     cnt = np.zeros(5, np.dtype("l"))
@@ -1078,6 +1051,8 @@ from .autoseed import (MotifSource, build_motifs, autoseed, predict_tf, svg_logo
                        adm_from_counts, adm_svg, write_results)
 from .generate import (fit_generative_model, generate_sequences, compare_sequences, read_sequences,  # noqa: E402
                        markov_fit, keep_features, read_adm, write_adm, read_pfm)
+from .genint_syntax import (fit_syntax_model, generate_syntax_sequences, compare_syntax_sequences,  # noqa: E402
+                            parse_pfmc2)
 from .background import gc_matched_background                               # noqa: E402
 from .bestmatch import best_motif, motif_database, motif_db_matrix, alignment_svg   # noqa: E402
 from .attribution import attribution_motifs, attribution_regions, load_attributions   # noqa: E402

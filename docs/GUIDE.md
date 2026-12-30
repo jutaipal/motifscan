@@ -544,6 +544,38 @@ most over/under-represented k-mers), GC, and per motif sites per sequence, stran
 Example above (10 motifs, 80 bp promoter fragments): site rates within 20 % of real (most within 10 %), 2-mer r = 0.99, 6-mer
 r = 0.77 (Markov-only: 0.69) - the missing 6-mer structure is what the next version should model.
 
+### Syntax-aware generative model (`fit_syntax_model`, genint-syntax v2)
+
+```python
+M = tm.fit_syntax_model("peaks.fa", mods, markov_order=2,
+                        anchor="center", stranded=False,           # or anchor=tss_positions, stranded=True
+                        strong_pvalue=3.5, weak_pvalue=2.0,        # weak-match smoothing floor
+                        affinity_mode="fermi_dirac",               # "pfm", "boltzmann", or "fermi_dirac"
+                        cooccurrence="parametric",                 # "parametric" (Ising J_AB) or "empirical"
+                        min_pair_counts=60.0, max_overlap=3, max_spacing=50)
+G = tm.generate_sequences(M, 50000, seed=1)                        # dispatches automatically to v2
+c = tm.compare_sequences("peaks.fa", G, M)                         # k-mers + affinity KS + co-occ + spacing/ori JS
+```
+Upgrades v1 with an explicit biophysical factor-graph model over site placements and affinities:
+- **Motif formats**: PWMs (`4 x W`), ADMs (`.adm` files / dicts), and `TFin3D` `.pfmc2`/`.admc2` records
+  (`tm.parse_pfmc2(path)`) providing 3D B-DNA steric clash & grazing-contact priors (`steric_prior_weight`).
+- **Deconvolved affinities**: exact order-1 Markov score DP gives zero-noise $P_{\text{bg}}(S)$ across the upper
+  tail; fits regularized Boltzmann ($\beta$) or Fermi-Dirac ($\beta, \mu$) occupancy curves to calibrate local
+  site posteriors $q_i = P(\text{signal} \mid S_i)$ and preserve weak-to-strong site affinity spectra.
+- **Co-occurrence**: both `"empirical"` (excess-calibrated joint count resampling) and `"parametric"` (exact
+  L2-regularized joint Ising MLE for $M \le 12$ / calibrated pseudolikelihood for $M > 12$, exposing explicit
+  pairwise log-odds weights `M["cooccurrence_J"]`).
+- **Anchor / TSS positioning**: two-scale Empirical-Bayes 1-body potential (`anchor_smooth_sigma`, `anchor_prior`,
+  `anchor_sharp_z`) with peak-masked smooth baseline so sharp elements (TATA at $-30$ bp, Inr at $0$) keep 1-bp
+  precision without Gaussian halo bleed, while sparse motifs shrink smoothly.
+- **Pairwise spacing, 4-way orientation, overlaps & weak-match smoothing**: hierarchical SS $\to$ SW $\to$ WW
+  tier blending (`min_pair_counts`, `weak_weight_exponent`, `weak_tier_decay`), analytical 1-body-conditioned
+  null subtraction (including explicit out-of-range $d > d_{\max}$ mass `psi_far`), two-scale total-mass
+  Dirichlet-Multinomial shrinkage (`weak_shrinkage`, `short_range_bp`, `spacing_smooth_sigma`, `orientation_prior`),
+  exact conditional Gibbs placement, and Boltzmann energy-sum forward-backward synthesis on overlapping sites ($d < 0$).
+- **Posterior variance tracking**: `M["spacing"]["post_var"]` and `M["anchor_potentials"][m]["post_var"]` expose
+  per-cell parameter uncertainty for downstream optimal experimental design.
+
 ### Shard extension and single build (defaults from v1.3.0)
 
 autoseed now extends each seed with `conditional="shard"` (section 8; lambda = the seeds' scale, signal total /

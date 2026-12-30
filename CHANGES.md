@@ -1,39 +1,23 @@
 # Changes
 
-## v1.11.0 (2026-12-28)
-
-### New
-- Optional PyTorch GPU (`conv1d`) scanning backend (`gpu=False` by default) for `scan_tss`, `scan_genome`,
-  and `known_motifs` (`pip install 'tss_motif[gpu]'`; default package stays NumPy-only).
-  - Non-fragile device readiness probe: checks PyTorch import, CUDA/MPS availability, free CUDA VRAM
-    (>= 160 MiB), and a live `conv1d` smoke test before scanning.
-  - Workload-aware fallback on `gpu=True`: if no working GPU is available (or a mid-scan GPU error occurs),
-    modest workloads (<= 5e10 estimated motif-bp, accounting for BED `regions` mask size) warn and fall back
-    seamlessly to the C CPU scanner; very large workloads (e.g. whole-genome full-DB scans) raise a clear
-    `RuntimeError` instead of stalling silently on CPU (`gpu="auto"` always falls back to C).
-  - `known_motifs(..., gpu=True)` aggregates motif hit counts directly on GPU (`counts_only=True`).
-- Exact-pattern fallback acceptance (`exact_z="auto"`, default `6.0` with `length_rule="shard"`) with
-  per-tile sequence-level variance (`tss_motif_counts_var`) and `"copper"` tier in `autoseed` /
-  `tier_by_halves` / `tiered_autoseed`, recovering sharp motifs (AP-1, CRE, GATA2, E-box, NRF1) whose
-  mismatches=1 neighbours dilute PWM enrichment while keeping 0 FPs on real-sequence matched nulls.
-- Reverse-complement seed deduplication before `top_n` in `autoseed` (non-legacy mode), doubling effective
-  extender capacity and cutting runtime.
-
-### Changed
-- `autoseed` defaults to `length_rule="shard"` (with binomial-thinning conditional noise for `d < 0`) and
-  `seed_min_z="auto"` (`5.0` under shard, disabled under `length_rule="ratio"` or `legacy=True`).
+## v1.10.3 (2026-12-29)
 
 ### Fixed
-- `attribution._dinuc_shuffle` (used by `autoseed(..., background="dinucleotide_shuffle")`) now keeps
-  non-ACGT characters (`N` from `suppress_microsatellites` or lowercase soft-masked repeats) fixed in place
-  and dinucleotide-shuffles each contiguous uppercase `ACGT` run independently, fixing distorted background
-  k-mer totals and dinucleotide counts.
+- **Count-space background subtraction before top-10 smoothing (`src/seeds.c`, `src/extend.c`):**
+  - `lm_Localmax` (`src/seeds.c`) previously smoothed signal counts (`smooth=2`) while passing hardcoded `1`
+    (unsmoothed) for background on `kmer1`, whereas `lm_check_kmer` smoothed both.
+  - Both `lm_smooth_kmer_counts` (`src/seeds.c`) and `se_shard_excess` (`src/extend.c`, `shard_smooth="top10"`)
+    previously computed `top10(signal) - scale * top10(background)` independently, selecting different
+    Hamming-1 neighbor subsets for signal vs. background. They now subtract background per neighbor first and
+    average the top-10 excess neighbors symmetrically (`lm_legacy_scale=1` preserves legacy CLI behavior).
+  - Regenerated `tests/golden.json` and hardened `tests/test_golden.py` to assert recovery of both planted
+    gold motifs (`ACCGGAAGT`, `TGAGTCA`) and cap spurious non-planted discoveries (`<= 1`, down from `4`
+    spurious silver dimers before the fix).
 
-## v1.10.3 – v1.10.4 (2026-12-19 – 2026-12-27)
-
-- Composition/dinucleotide background controls (`dinucleotide_correction="local"`,
-  `suppress_microsatellites`, `report_width="ic"`), `keep_features`, `gc_matched_background`, soft-masking,
-  and golden/validation test coverage.
+### Added
+- `genint_syntax` (v2): co-occurrence, spacing/orientation syntax, weak-match smoothing, TSS anchors,
+  affinities, ADM & 3D priors (`tss_motif/genint_syntax.py`, `tests/test_genint_syntax.py`, `docs/GUIDE.md`,
+  `examples/benchmark_undersampling.py`).
 
 ## v1.10.2 (2026-12-18)
 

@@ -239,13 +239,17 @@ def _bridge(rng, L_seq, fixed, pi, T):
     return out
 
 
-def generate_sequences(model, n, seed=0, length=None, with_motifs=True, chunk=2000):
-    """Sample n sequences from a fit_generative_model() model.
+def generate_sequences(model, n, seed=0, length=None, with_motifs=True, chunk=2000, **kwargs):
+    """Sample n sequences from a fit_generative_model() or fit_syntax_model() model.
 
     length      fixed length (default: lengths of the real sequences, resampled)
     with_motifs False: background (Markov chain) only, as a null set
     Returns dict: sequences (list of str), codes (list of uint8 arrays), sites (list per sequence of
     (motif index, start, strand)), seed."""
+    if isinstance(model, dict) and model.get("version") == 2:
+        from .genint_syntax import generate_syntax_sequences
+        return generate_syntax_sequences(model, n, seed=seed, length=length, with_motifs=with_motifs,
+                                         chunk=chunk, **kwargs)
     rng = np.random.default_rng(seed)
     lengths = np.full(n, int(length)) if length is not None else rng.choice(model["lengths"], n)
     nm = len(model["probs"])
@@ -304,12 +308,17 @@ def _kmer_freq(codes, k):
     return cnt / max(cnt.sum(), 1)
 
 
-def compare_sequences(real, generated, model=None, k_values=(1, 2, 3, 4, 5, 6), max_sequences=200000):
+def compare_sequences(real, generated, model=None, k_values=(1, 2, 3, 4, 5, 6), max_sequences=200000, **kwargs):
     """Statistics of real vs generated sequences (each: file path, list of str, or generate_sequences result).
 
     Returns dict: kmers (per k: pearson r of log frequencies, max |log2 ratio|, most over- and
     under-represented k-mers in generated), gc (real, generated), and with a model: sites (per motif: sites per
-    sequence real / generated, fraction on + strand, position histograms (10 bins) real / generated)."""
+    sequence real / generated, fraction on + strand, position histograms (10 bins) real / generated; for v2
+    models also affinity KS, anchor JS, co-occurrence correlation, and pairwise spacing-orientation JS)."""
+    if isinstance(model, dict) and model.get("version") == 2:
+        from .genint_syntax import compare_syntax_sequences
+        return compare_syntax_sequences(real, generated, model, k_values=k_values,
+                                        max_sequences=max_sequences, **kwargs)
     if isinstance(generated, dict):
         generated = generated["codes"]
     R, G = _as_codes(real, max_sequences), _as_codes(generated, max_sequences)
